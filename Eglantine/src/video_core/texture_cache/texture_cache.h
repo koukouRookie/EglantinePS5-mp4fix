@@ -2497,6 +2497,89 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
     constexpr ImageFlagBits excluded = ImageFlagBits::Sparse | ImageFlagBits::Converted |
                                        ImageFlagBits::AcceleratedUpload | ImageFlagBits::Unbacked |
                                        ImageFlagBits::TrimmedLevels;
+#if defined(__PROSPERO__)
+    // PS5: compressed lighting volumes (e.g. 1664x448x1344 BC1/BC6H) can be
+    // hundreds of MiB each. Uploading several whole volumes in one submission keeps
+    // all of their staging allocations alive. Copy complete block-depth groups instead,
+    // using one small pinned staging allocation and waiting before overwriting it.
+    // Never force a submit inside StagingBufferPool::Request: other callers may still
+    // be recording commands that reference a staging buffer from the current tick.
+    if constexpr (std::is_same_v<Runtime, Vulkan::TextureCacheRuntime>) {
+        const auto& info = image.info;
+        constexpr u64 volume_budget = 64_MiB;
+        constexpr auto volume_excluded = excluded | ImageFlagBits::Rescaled;
+        if (info.type == ImageType::e3D &&
+            info.resources.layers == 1 && info.resources.levels == 1 && info.num_samples == 1 &&
+            IsPixelFormatBCn(info.format) && False(image.flags & volume_excluded) &&
+            MapSizeBytes(image) >= min_size) {
+            const auto swizzle = FullUploadSwizzles(info).front();
+            const auto tiles = swizzle.num_tiles;
+            const auto block = swizzle.block;
+            const u32 bpp = VideoCore::Surface::BytesPerBlock(info.format);
+            const u32 stride_alignment = CalculateLevelStrideAlignment(info, 0);
+            // Validate the layout before touching the destination. The swizzler's Z groups
+            // are contiguous, including padding in the last group. Reject layouts whose
+            // actual mip size disagrees with that geometry and retain the original path.
+            if (block.width == 0 && block.height == info.block.height && block.height < 8 &&
+                block.depth < 8 && stride_alignment < 16 && tiles.depth > 0) {
+                const u32 group_depth = 1U << block.depth;
+                const u64 stride = Common::AlignUpLog2(u64{tiles.width}, stride_alignment) * bpp;
+                const u64 gobs_x = Common::DivCeil(stride, u64{64});
+                const u64 bands = Common::DivCeil(u64{tiles.height}, u64{8} << block.height);
+                const u64 guest_group = gobs_x * bands * (u64{512} << (block.height + block.depth));
+                const u64 host_slice = u64{tiles.width} * tiles.height * bpp;
+                const u64 host_group = host_slice * group_depth;
+                const u64 groups = Common::DivCeil(u64{tiles.depth}, u64{group_depth});
+                const u64 largest_group = (std::max)(guest_group, host_group);
+                const u64 guest_total = CalculateMipLevelSizes(info)[0];
+                if (largest_group != 0 && largest_group <= volume_budget &&
+                    guest_group * groups == guest_total && guest_total <= image.guest_size_bytes &&
+                    host_slice * tiles.depth == MapSizeBytes(image)) {
+                    const u64 batch_groups = (std::min)(groups, volume_budget / largest_group);
+                    const u64 staging_bytes = batch_groups * host_group;
+                    std::vector<u8> guest(static_cast<size_t>(batch_groups * guest_group));
+                    auto staging = runtime.UploadStagingBuffer(static_cast<size_t>(staging_bytes), true);
+                    LOG_INFO(HW_GPU, "EDEN_VOLUME_STAGING image={:#x} {}x{}x{} full={} MiB staging={} MiB batches={}",
+                             image.gpu_addr, info.size.width, info.size.height, info.size.depth,
+                             MapSizeBytes(image) >> 20, staging_bytes >> 20,
+                             Common::DivCeil(groups, batch_groups));
+                    for (u64 group = 0; group < groups; group += batch_groups) {
+                        const u64 count = (std::min)(batch_groups, groups - group);
+                        const u32 z = static_cast<u32>(group * group_depth);
+                        const u32 depth = static_cast<u32>((std::min)(count * group_depth,
+                                                                       u64{tiles.depth - z}));
+                        const size_t guest_bytes = static_cast<size_t>(count * guest_group);
+                        const size_t host_bytes = static_cast<size_t>(depth * host_slice);
+                        gpu_memory->ReadBlockUnsafe(image.gpu_addr + group * guest_group,
+                                                    guest.data(), guest_bytes);
+                        Tegra::Texture::UnswizzleTexture(staging.mapped_span.first(host_bytes),
+                            std::span<const u8>{guest.data(), guest_bytes}, bpp, tiles.width,
+                            tiles.height, depth, block.height, block.depth, stride_alignment,
+                            gpu_memory->UsesNativeTiling());
+                        const std::array copies{BufferImageCopy{
+                            .buffer_offset = 0,
+                            .buffer_size = host_bytes,
+                            .buffer_row_length = Common::AlignUp(info.size.width, u32{4}),
+                            .buffer_image_height = Common::AlignUp(info.size.height, u32{4}),
+                            .image_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1},
+                            .image_offset = {0, 0, static_cast<s32>(z)},
+                            .image_extent = {info.size.width, info.size.height, depth},
+                        }};
+                        image.UploadMemory(staging, copies);
+                        // The CPU must not overwrite this allocation while a GPU copy reads it.
+                        // Keep it deferred across submissions, then release on the final tick.
+                        if (group + count == groups) {
+                            runtime.FreeDeferredStagingBuffer(staging);
+                        }
+                        runtime.Finish();
+                    }
+                    runtime.InsertUploadMemoryBarrier();
+                    return true;
+                }
+            }
+        }
+    }
+#endif
     if (True(image.flags & excluded) || image.info.type != ImageType::e2D ||
         MapSizeBytes(image) < min_size) {
         return false;
