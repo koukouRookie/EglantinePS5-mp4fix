@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <numeric>
 #include <cstdlib>
+#include <cstdio>
 #include <limits>
 #include <map>
 #include <vector>
@@ -2365,7 +2366,25 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
 
     const bool gpu_unswizzle_enabled = Settings::values.gpu_unswizzle_enabled.GetValue();
 
-    if (gpu_unswizzle_enabled &&
+    // PS5: async unswizzle pins a buffer of the entire volume size in TickAsyncUnswizzle.
+    // Route the large, single-mip compressed volumes through the bounded CPU upload instead.
+    bool bounded_volume_upload = false;
+#if defined(__PROSPERO__)
+    if constexpr (std::is_same_v<Runtime, Vulkan::TextureCacheRuntime>) {
+        bounded_volume_upload = image.info.type == ImageType::e3D &&
+                                IsPixelFormatBCn(image.info.format) &&
+                                image.info.resources.levels == 1 &&
+                                image.info.resources.layers == 1 &&
+                                MapSizeBytes(image) >= 64_MiB;
+        if (bounded_volume_upload) {
+            std::fprintf(stderr, "EDEN_VOLUME_V6_ROUTE addr=%llx full=%u flags=%08x sparse=%d async=%d\n",
+                         static_cast<unsigned long long>(image.gpu_addr), MapSizeBytes(image),
+                         static_cast<u32>(image.flags),
+                         int(True(image.flags & ImageFlagBits::Sparse)), int(gpu_unswizzle_enabled));
+        }
+    }
+#endif
+    if (!bounded_volume_upload && gpu_unswizzle_enabled &&
         IsPixelFormatBCn(image.info.format) &&
         image.info.type == ImageType::e3D &&
         image.info.resources.levels == 1 &&
@@ -2507,11 +2526,16 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
     if constexpr (std::is_same_v<Runtime, Vulkan::TextureCacheRuntime>) {
         const auto& info = image.info;
         constexpr u64 volume_budget = 64_MiB;
-        constexpr auto volume_excluded = excluded | ImageFlagBits::Rescaled;
-        if (info.type == ImageType::e3D &&
+        // Sparse here means non-contiguous guest memory, not a sparse Vulkan image.
+        // ReadBlockUnsafe walks guest pages and zero-fills holes, just as the full upload does.
+        // Keep the host-sparse/converted/trimmed paths excluded.
+        constexpr auto volume_excluded = (excluded & ~ImageFlagBits::Sparse) |
+                                         ImageFlagBits::Rescaled | ImageFlagBits::SparseLayers |
+                                         ImageFlagBits::SparseTiles;
+        const bool large_volume = info.type == ImageType::e3D && MapSizeBytes(image) >= min_size;
+        if (large_volume &&
             info.resources.layers == 1 && info.resources.levels == 1 && info.num_samples == 1 &&
-            IsPixelFormatBCn(info.format) && False(image.flags & volume_excluded) &&
-            MapSizeBytes(image) >= min_size) {
+            IsPixelFormatBCn(info.format) && False(image.flags & volume_excluded)) {
             const auto swizzle = FullUploadSwizzles(info).front();
             const auto tiles = swizzle.num_tiles;
             const auto block = swizzle.block;
@@ -2538,6 +2562,11 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
                     const u64 batch_groups = (std::min)(groups, volume_budget / largest_group);
                     const u64 staging_bytes = batch_groups * host_group;
                     std::vector<u8> guest(static_cast<size_t>(batch_groups * guest_group));
+                    std::fprintf(stderr, "EDEN_VOLUME_V6_START addr=%llx full=%u staging=%llu batches=%llu sparse=%d\n",
+                                 static_cast<unsigned long long>(image.gpu_addr), MapSizeBytes(image),
+                                 static_cast<unsigned long long>(staging_bytes),
+                                 static_cast<unsigned long long>(Common::DivCeil(groups, batch_groups)),
+                                 int(True(image.flags & ImageFlagBits::Sparse)));
                     auto staging = runtime.UploadStagingBuffer(static_cast<size_t>(staging_bytes), true);
                     LOG_INFO(HW_GPU, "EDEN_VOLUME_STAGING image={:#x} {}x{}x{} full={} MiB staging={} MiB batches={}",
                              image.gpu_addr, info.size.width, info.size.height, info.size.depth,
@@ -2574,9 +2603,27 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
                         runtime.Finish();
                     }
                     runtime.InsertUploadMemoryBarrier();
+                    std::fprintf(stderr, "EDEN_VOLUME_V6_DONE addr=%llx full=%u staging=%llu\n",
+                                 static_cast<unsigned long long>(image.gpu_addr), MapSizeBytes(image),
+                                 static_cast<unsigned long long>(staging_bytes));
                     return true;
                 }
+                std::fprintf(stderr, "EDEN_VOLUME_V6_SKIP geometry addr=%llx group=%llu guest_calc=%llu guest_mip=%llu guest_image=%u host_calc=%llu map=%u\n",
+                             static_cast<unsigned long long>(image.gpu_addr),
+                             static_cast<unsigned long long>(largest_group),
+                             static_cast<unsigned long long>(guest_group * groups),
+                             static_cast<unsigned long long>(guest_total), image.guest_size_bytes,
+                             static_cast<unsigned long long>(host_slice * tiles.depth), MapSizeBytes(image));
+            } else {
+                std::fprintf(stderr, "EDEN_VOLUME_V6_SKIP layout addr=%llx block=%u,%u,%u height=%u align=%u depth=%u\n",
+                             static_cast<unsigned long long>(image.gpu_addr), block.width, block.height,
+                             block.depth, info.block.height, stride_alignment, tiles.depth);
             }
+        } else if (large_volume) {
+            std::fprintf(stderr, "EDEN_VOLUME_V6_SKIP flags_or_format addr=%llx flags=%08x excluded=%08x format=%u layers=%d levels=%d samples=%u map=%u\n",
+                         static_cast<unsigned long long>(image.gpu_addr), static_cast<u32>(image.flags),
+                         static_cast<u32>(image.flags & volume_excluded), static_cast<u32>(info.format),
+                         int(info.resources.layers), int(info.resources.levels), u32(info.num_samples), MapSizeBytes(image));
         }
     }
 #endif
