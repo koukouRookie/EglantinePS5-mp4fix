@@ -2405,3 +2405,15 @@ msgstr "ΑΡΧΕΙΟ ΕΝΑΛΛΑΓΗΣ"
 #: pe/ui/game_options.cpp, pe/ui/settings.cpp
 msgid "A game short of memory may write some of it to the console's storage: up to 8 GiB a day, which wears the flash. Off, a game that runs out of memory ends."
 msgstr "Ένα παιχνίδι με έλλειψη μνήμης μπορεί να γράψει μέρος της στον χώρο αποθήκευσης της κονσόλας: έως 8 GiB την ημέρα, κάτι που φθείρει τη μνήμη flash. Όταν είναι ανενεργό, ένα παιχνίδι που μένει χωρίς μνήμη τερματίζεται."
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anti-aliasing"
+msgstr "Εξομάλυνση ακμών"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anisotropic filtering"
+msgstr "Ανισότροπο φιλτράρισμα"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Game default"
+msgstr "Προεπιλογή παιχνιδιού"

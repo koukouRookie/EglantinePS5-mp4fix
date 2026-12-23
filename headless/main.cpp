@@ -1159,6 +1159,19 @@ int main(int argc, char** argv) {
             const int filter = video.upscaling_filter;
             Settings::values.resolution_setup.SetValue(resolutions[resolution]);
             Settings::values.scaling_filter.SetValue(filters[filter]);
+            static constexpr Settings::AntiAliasing aa_modes[] = {
+                Settings::AntiAliasing::None, Settings::AntiAliasing::Fxaa, Settings::AntiAliasing::Smaa};
+            static constexpr Settings::AnisotropyMode af_modes[] = {
+                Settings::AnisotropyMode::Automatic, Settings::AnisotropyMode::Default,
+                Settings::AnisotropyMode::X2, Settings::AnisotropyMode::X4,
+                Settings::AnisotropyMode::X8, Settings::AnisotropyMode::X16};
+            static_assert(std::size(aa_modes) == std::size(Eden::kAntiAliasingKeys));
+            static_assert(std::size(af_modes) == std::size(Eden::kAnisotropyKeys));
+            Settings::values.anti_aliasing.SetValue(aa_modes[video.anti_aliasing]);
+            Settings::values.max_anisotropy.SetValue(af_modes[video.anisotropic_filtering]);
+            Eden::Report("launch", fmt::format("EDEN_GRAPHICS_V11 AA={} AF={}",
+                Eden::kAntiAliasingKeys[video.anti_aliasing],
+                Eden::kAnisotropyKeys[video.anisotropic_filtering]).c_str());
             Settings::UpdateRescalingInfo();
             // ASTC textures are kept as BC3 (ProsperoEden). The console's GPU has no ASTC, so Eden
             // holds such a texture decoded, at four bytes a pixel; BC3 takes one. A large open-world
@@ -1385,6 +1398,12 @@ int main(int argc, char** argv) {
                 profile["frame_gen_target"] = Settings::values.frame_gen_target_rate.GetValue();
                 profile["frame_gen_multiplier"] = Settings::values.frame_gen_multiplier.GetValue();
 #endif
+                // Old profiles used the unchanged FXAA/Automatic defaults implicitly.
+                // Keep those caches reusable; non-default selections get separate manifests.
+                if (video.anti_aliasing != Eden::kDefaultAntiAliasing)
+                    profile["anti_aliasing"] = unsigned(Settings::values.anti_aliasing.GetValue());
+                if (video.anisotropic_filtering != Eden::kDefaultAnisotropy)
+                    profile["anisotropic_filtering"] = unsigned(Settings::values.max_anisotropy.GetValue());
                 const auto selection = Eden::ShaderProfile::Select(original_shader_dir, profile.dump());
                 Common::FS::SetEdenPath(Common::FS::EdenPath::ShaderDir, selection.directory);
                 if (Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir) != selection.directory)

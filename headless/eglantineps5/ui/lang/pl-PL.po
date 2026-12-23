@@ -2405,3 +2405,15 @@ msgstr "PLIK WYMIANY"
 #: pe/ui/game_options.cpp, pe/ui/settings.cpp
 msgid "A game short of memory may write some of it to the console's storage: up to 8 GiB a day, which wears the flash. Off, a game that runs out of memory ends."
 msgstr "Gra, której brakuje pamięci, może zapisać jej część w pamięci masowej konsoli: do 8 GiB dziennie, co zużywa pamięć flash. Po wyłączeniu gra, której zabraknie pamięci, zostaje zakończona."
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anti-aliasing"
+msgstr "Wygładzanie krawędzi"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anisotropic filtering"
+msgstr "Filtrowanie anizotropowe"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Game default"
+msgstr "Domyślne gry"

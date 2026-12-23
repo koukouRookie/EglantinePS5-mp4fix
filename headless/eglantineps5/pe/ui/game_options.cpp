@@ -117,6 +117,11 @@ std::vector<Option> options(int category, const GameSettings &game, Preferences 
                         pick(services.filter_labels(), prefs.filter)});
         rows.push_back({tr("Refresh rate"), rates, game.refresh, pick(rates, prefs.refresh)});
         rows.push_back({tr("FPS overlay"), off_on, game.hud, on_off(prefs.hud)});
+        const std::vector<std::string> aa = {tr("Off"), "FXAA", "SMAA"};
+        const std::vector<std::string> af = {tr("Automatic"), tr("Game default"), "2x", "4x", "8x", "16x"};
+        rows.push_back({tr("Anti-aliasing"), aa, game.anti_aliasing, pick(aa, prefs.anti_aliasing)});
+        rows.push_back({tr("Anisotropic filtering"), af, game.anisotropic_filtering,
+                        pick(af, prefs.anisotropic_filtering)});
         // Appended last on purpose: the rows above keep the indexes with_option() and the
         // saved game settings use. Vulkan only -- the OpenGL renderer has no frame generation.
         // Not shown in a build without it; greyed out while Lossless Scaling is the type and the
@@ -199,8 +204,9 @@ GameSettings with_option(GameSettings game, int category, int row, int value, co
     {
     case category_video:
         (row == 0 ? game.renderer : row == 1 ? game.resolution : row == 2 ? game.filter :
-         row == 3 ? game.refresh : row == 4 ? game.hud : row == 5 ? game.frame_gen :
-         row == 6 ? game.frame_gen_target : row == 7 ? game.frame_gen_multiplier : game.frame_gen_type) = value;
+         row == 3 ? game.refresh : row == 4 ? game.hud : row == 5 ? game.anti_aliasing :
+         row == 6 ? game.anisotropic_filtering : row == 7 ? game.frame_gen :
+         row == 8 ? game.frame_gen_target : row == 9 ? game.frame_gen_multiplier : game.frame_gen_type) = value;
         break;
     case category_performance:
         game.performance[static_cast<std::size_t>(std::clamp(row, 0, kSwapFileRow))] = value;
@@ -244,7 +250,8 @@ int Launcher::game_overrides(int category) const
     case category_video:
         return (game.renderer >= 0) + (game.resolution >= 0) + (game.filter >= 0) + (game.refresh >= 0) +
                (game.hud >= 0) + (game.frame_gen >= 0) + (game.frame_gen_target >= 0) +
-               (game.frame_gen_multiplier >= 0) + (game.frame_gen_type >= 0);
+               (game.frame_gen_multiplier >= 0) + (game.frame_gen_type >= 0) +
+               (game.anti_aliasing >= 0) + (game.anisotropic_filtering >= 0);
     case category_performance:
         return static_cast<int>(
             std::count_if(game.performance.begin(), game.performance.end(), [](int v) { return v >= 0; }));

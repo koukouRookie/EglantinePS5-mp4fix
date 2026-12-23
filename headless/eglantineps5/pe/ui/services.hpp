@@ -331,6 +331,8 @@ struct Preferences
     bool skip_invalidation = false; // fewer invalidations of what the GPU caches hold
     bool swap_file = true;          // a game short of memory may write some of it to the storage
     ButtonMapping mapping = kDefaultMapping; // Settings > Controls > Button mapping
+    int anti_aliasing = 1; // Off, FXAA, SMAA
+    int anisotropic_filtering = 0; // Automatic, game, 2x, 4x, 8x, 16x
 };
 
 // What one game does differently from Settings (Library > Game settings). Each value is -1 while
@@ -357,6 +359,8 @@ struct GameSettings
     // unsafe CPU, unsafe DMA, reactive flushing, skip invalidation, swap file.
     std::array<int, 8> performance{-1, -1, -1, -1, -1, -1, -1, -1};
     int64_t rng_seed = -1;
+    int anti_aliasing = -1;
+    int anisotropic_filtering = -1;
 };
 
 // One cheat of a mod that lists several: each is chosen on its own.

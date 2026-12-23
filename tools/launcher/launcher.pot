@@ -2583,3 +2583,15 @@ msgstr ""
 #: pe/ui/browse.cpp
 msgid "{0}/ (one folder per game ID)"
 msgstr ""
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anti-aliasing"
+msgstr ""
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anisotropic filtering"
+msgstr ""
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Game default"
+msgstr ""

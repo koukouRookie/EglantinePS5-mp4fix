@@ -1303,6 +1303,8 @@ pe::ui::GameSettings EdenServices::game_settings(std::uint64_t title_id) {
     result.renderer = saved.renderer;
     result.resolution = saved.resolution;
     result.filter = saved.upscaling_filter;
+    result.anti_aliasing = saved.anti_aliasing;
+    result.anisotropic_filtering = saved.anisotropic_filtering;
     result.refresh = saved.refresh;
     result.hud = saved.hud;
     result.frame_gen = saved.frame_gen;
@@ -1326,6 +1328,8 @@ bool EdenServices::set_game_settings(std::uint64_t title_id, const pe::ui::GameS
     value.renderer = settings.renderer;
     value.resolution = settings.resolution;
     value.upscaling_filter = settings.filter;
+    value.anti_aliasing = settings.anti_aliasing;
+    value.anisotropic_filtering = settings.anisotropic_filtering;
     value.refresh = settings.refresh;
     value.hud = settings.hud;
     value.frame_gen = settings.frame_gen;
@@ -1360,6 +1364,8 @@ pe::ui::Preferences EdenServices::preferences() {
     result.renderer = saved.backend == Eden::GraphicsBackend::OpenGL ? 0 : 1;
     result.resolution = saved.resolution;
     result.filter = saved.upscaling_filter;
+    result.anti_aliasing = saved.anti_aliasing;
+    result.anisotropic_filtering = saved.anisotropic_filtering;
     result.refresh = saved.refresh;
     result.output = saved.output;
     result.frame_gen = saved.frame_gen;
@@ -1403,6 +1409,8 @@ bool EdenServices::set_preferences(const pe::ui::Preferences& preferences) {
     value.backend = preferences.renderer == 0 ? Eden::GraphicsBackend::OpenGL : Eden::GraphicsBackend::Vulkan;
     value.resolution = preferences.resolution;
     value.upscaling_filter = preferences.filter;
+    value.anti_aliasing = preferences.anti_aliasing;
+    value.anisotropic_filtering = preferences.anisotropic_filtering;
     value.refresh = preferences.refresh;
     value.output = preferences.output;
     value.frame_gen = preferences.frame_gen;

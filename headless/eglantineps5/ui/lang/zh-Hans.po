@@ -2405,3 +2405,15 @@ msgstr "交换文件"
 #: pe/ui/game_options.cpp, pe/ui/settings.cpp
 msgid "A game short of memory may write some of it to the console's storage: up to 8 GiB a day, which wears the flash. Off, a game that runs out of memory ends."
 msgstr "内存不足的游戏可将部分内存写入主机存储：每天最多 8 GiB，会磨损闪存。关闭后，内存耗尽的游戏会结束。"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anti-aliasing"
+msgstr "抗锯齿"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anisotropic filtering"
+msgstr "各向异性过滤"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Game default"
+msgstr "游戏默认"

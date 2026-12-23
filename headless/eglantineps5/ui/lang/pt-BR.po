@@ -2405,3 +2405,15 @@ msgstr "ARQUIVO DE TROCA"
 #: pe/ui/game_options.cpp, pe/ui/settings.cpp
 msgid "A game short of memory may write some of it to the console's storage: up to 8 GiB a day, which wears the flash. Off, a game that runs out of memory ends."
 msgstr "Um jogo com pouca memória pode gravar parte dela no armazenamento do console: até 8 GiB por dia, o que desgasta a memória flash. Desligado, um jogo que ficar sem memória é encerrado."
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anti-aliasing"
+msgstr "Suavização de serrilhado"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anisotropic filtering"
+msgstr "Filtragem anisotrópica"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Game default"
+msgstr "Padrão do jogo"

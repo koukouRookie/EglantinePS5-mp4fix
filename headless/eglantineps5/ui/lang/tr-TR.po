@@ -2405,3 +2405,15 @@ msgstr "TAKAS DOSYASI"
 #: pe/ui/game_options.cpp, pe/ui/settings.cpp
 msgid "A game short of memory may write some of it to the console's storage: up to 8 GiB a day, which wears the flash. Off, a game that runs out of memory ends."
 msgstr "Belleği yetmeyen bir oyun bir kısmını konsolun depolama alanına yazabilir: günde en fazla 8 GiB, bu da flash belleği yıpratır. Kapalıyken belleği tükenen oyun sona erer."
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anti-aliasing"
+msgstr "Kenar yumuşatma"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anisotropic filtering"
+msgstr "Anizotropik filtreleme"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Game default"
+msgstr "Oyun varsayılanı"
