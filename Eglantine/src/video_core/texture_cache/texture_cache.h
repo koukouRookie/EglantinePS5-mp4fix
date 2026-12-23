@@ -20,6 +20,10 @@
 #include <utility>
 #include "common/container/unordered_map.h"
 #include <boost/container/small_vector.hpp>
+#if defined(__PROSPERO__)
+#define XXH_INLINE_ALL
+#include <xxhash.h>
+#endif
 
 #include "common/alignment.h"
 #include "common/memory_detect.h"
@@ -2486,6 +2490,7 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
     if (stored) {
         runtime.InsertUploadMemoryBarrier();
     } else if (!UploadInChunks(image)) {
+        image.InvalidateVolumeUploadHashes();
         auto staging = runtime.UploadStagingBuffer(MapSizeBytes(image));
         UploadImageContents(image, staging);
         runtime.InsertUploadMemoryBarrier();
@@ -2567,7 +2572,24 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
                                  static_cast<unsigned long long>(staging_bytes),
                                  static_cast<unsigned long long>(Common::DivCeil(groups, batch_groups)),
                                  int(True(image.flags & ImageFlagBits::Sparse)));
-                    auto staging = runtime.UploadStagingBuffer(static_cast<size_t>(staging_bytes), true);
+                    // Only compare digests for a still-live, read-only host image. Sparse guest
+                    // remaps are deliberately NOT assumed unchanged: every byte (holes read as
+                    // zero) is read and hashed again, including padding. Aliases, GPU writes,
+                    // scaling and async work all disable reuse. The cache belongs to ImageBase.
+                    const bool native = gpu_memory->UsesNativeTiling();
+                    const bool cacheable = True(image.flags & ImageFlagBits::Sparse) &&
+                        False(image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::Alias |
+                                             ImageFlagBits::IsDecoding)) &&
+                        image.aliased_images.empty() && !image.HasScaled();
+                    const size_t num_batches = static_cast<size_t>(Common::DivCeil(groups, batch_groups));
+                    const bool compare = cacheable && image.volume_hash_tick == image.modification_tick &&
+                        image.volume_hash_native == native && image.volume_batch_hashes.size() == num_batches;
+                    std::vector<std::array<u64, 2>> next_hashes;
+                    if (cacheable) {
+                        next_hashes.reserve(num_batches);
+                    }
+                    std::optional<decltype(runtime.UploadStagingBuffer(size_t{}, true))> staging;
+                    u64 reused_bytes = 0, uploaded_bytes = 0, reused_batches = 0, uploaded_batches = 0;
                     LOG_INFO(HW_GPU, "EDEN_VOLUME_STAGING image={:#x} {}x{}x{} full={} MiB staging={} MiB batches={}",
                              image.gpu_addr, info.size.width, info.size.height, info.size.depth,
                              MapSizeBytes(image) >> 20, staging_bytes >> 20,
@@ -2581,10 +2603,23 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
                         const size_t host_bytes = static_cast<size_t>(depth * host_slice);
                         gpu_memory->ReadBlockUnsafe(image.gpu_addr + group * guest_group,
                                                     guest.data(), guest_bytes);
-                        Tegra::Texture::UnswizzleTexture(staging.mapped_span.first(host_bytes),
+                        if (cacheable) {
+                            const auto digest = XXH3_128bits(guest.data(), guest_bytes);
+                            const std::array<u64, 2> hash{digest.low64, digest.high64};
+                            const size_t index = next_hashes.size();
+                            next_hashes.push_back(hash);
+                            if (compare && image.volume_batch_hashes[index] == hash) {
+                                reused_bytes += host_bytes;
+                                ++reused_batches;
+                                continue;
+                            }
+                        }
+                        if (!staging) {
+                            staging.emplace(runtime.UploadStagingBuffer(static_cast<size_t>(staging_bytes), true));
+                        }
+                        Tegra::Texture::UnswizzleTexture(staging->mapped_span.first(host_bytes),
                             std::span<const u8>{guest.data(), guest_bytes}, bpp, tiles.width,
-                            tiles.height, depth, block.height, block.depth, stride_alignment,
-                            gpu_memory->UsesNativeTiling());
+                            tiles.height, depth, block.height, block.depth, stride_alignment, native);
                         const std::array copies{BufferImageCopy{
                             .buffer_offset = 0,
                             .buffer_size = host_bytes,
@@ -2594,15 +2629,30 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
                             .image_offset = {0, 0, static_cast<s32>(z)},
                             .image_extent = {info.size.width, info.size.height, depth},
                         }};
-                        image.UploadMemory(staging, copies);
-                        // The CPU must not overwrite this allocation while a GPU copy reads it.
-                        // Keep it deferred across submissions, then release on the final tick.
-                        if (group + count == groups) {
-                            runtime.FreeDeferredStagingBuffer(staging);
-                        }
+                        image.UploadMemory(*staging, copies);
+                        uploaded_bytes += host_bytes;
+                        ++uploaded_batches;
+                        // One bounded allocation; only changed batches submit and wait. A digest
+                        // hit needs neither staging nor a GPU wait. Never overwrite an in-flight copy.
                         runtime.Finish();
                     }
+                    if (staging) {
+                        runtime.FreeDeferredStagingBuffer(*staging);
+                    }
+                    if (cacheable) {
+                        image.volume_batch_hashes = std::move(next_hashes);
+                        image.volume_hash_tick = image.modification_tick;
+                        image.volume_hash_native = native;
+                    } else {
+                        image.InvalidateVolumeUploadHashes();
+                    }
                     runtime.InsertUploadMemoryBarrier();
+                    std::fprintf(stderr, "EDEN_VOLUME_V7_RESULT addr=%llx compared=%d cacheable=%d uploaded=%llu reused=%llu batches=%llu reused_batches=%llu\n",
+                                 static_cast<unsigned long long>(image.gpu_addr), int(compare), int(cacheable),
+                                 static_cast<unsigned long long>(uploaded_bytes),
+                                 static_cast<unsigned long long>(reused_bytes),
+                                 static_cast<unsigned long long>(uploaded_batches),
+                                 static_cast<unsigned long long>(reused_batches));
                     std::fprintf(stderr, "EDEN_VOLUME_V6_DONE addr=%llx full=%u staging=%llu\n",
                                  static_cast<unsigned long long>(image.gpu_addr), MapSizeBytes(image),
                                  static_cast<unsigned long long>(staging_bytes));
@@ -3075,6 +3125,7 @@ bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
 
 template <class P>
 void TextureCache<P>::InvalidateScale(Image& image) {
+    image.InvalidateVolumeUploadHashes();
     // Its views are deleted: a fast draw delta draw keeping one must not follow.
     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
     ++scale_epoch;
@@ -4658,6 +4709,7 @@ void TextureCache<P>::RemoveFramebuffers(std::span<const ImageViewId> removed_vi
 
 template <class P>
 void TextureCache<P>::MarkModification(ImageBase& image) noexcept {
+    image.InvalidateVolumeUploadHashes();
     if (False(image.flags & ImageFlagBits::GpuModified)) {
         ArmImageReadTraps(image);
     }
@@ -4767,6 +4819,7 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
     }
     Image& image = slot_images[image_id];
     if (invalidate) {
+        image.InvalidateVolumeUploadHashes();
         image.flags &= ~(ImageFlagBits::CpuModified | ImageFlagBits::GpuModified);
         if (False(image.flags & ImageFlagBits::Tracked)) {
             TrackImage(image, image_id);
@@ -4832,6 +4885,7 @@ void TextureCache<P>::PrepareImageView(ImageViewId image_view_id, bool is_modifi
 template <class P>
 void TextureCache<P>::CopyImage(ImageId dst_id, ImageId src_id, std::vector<ImageCopy> copies) {
     Image& dst = slot_images[dst_id];
+    dst.InvalidateVolumeUploadHashes();
     Image& src = slot_images[src_id];
     if (True(dst.flags & ImageFlagBits::UnwrittenSparse) ||
         True(src.flags & ImageFlagBits::UnwrittenSparse)) {
