@@ -21,6 +21,9 @@
 #include "common/container/unordered_map.h"
 #include <boost/container/small_vector.hpp>
 #if defined(__PROSPERO__)
+#include <latch>
+#include "video_core/textures/workers.h"
+#include "video_core/texture_cache/volume_cpu.h"
 #define XXH_INLINE_ALL
 #include <xxhash.h>
 #endif
@@ -2602,6 +2605,28 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
                     std::optional<decltype(runtime.UploadStagingBuffer(size_t{}, true))> staging;
                     u64 reused_bytes = 0, uploaded_bytes = 0, reused_batches = 0, uploaded_batches = 0;
                     u64 waits = 0;
+                    u64 hash_parallel = 0, decode_parallel = 0, fast_decodes = 0, fallback_decodes = 0;
+                    static const bool cpu_v10 = [] {
+                        const char* value = std::getenv("EDEN_MP4_V10_CPU");
+                        return value == nullptr || value[0] != '0';
+                    }();
+                    // The guest snapshot is owned by this upload. A worker only reads it,
+                    // and writes its own disjoint output range. Never queue behind a busy
+                    // pool, never hold a job past this batch or a staging-buffer reuse.
+                    const auto run_two = [](auto&& first, auto&& second) {
+                        std::latch done{1};
+                        if (!Tegra::Texture::GetThreadWorkers().TryQueueWork([&] {
+                            first();
+                            done.count_down();
+                        })) {
+                            first();
+                            second();
+                            return false;
+                        }
+                        second();
+                        done.wait();
+                        return true;
+                    };
                     std::array<BufferImageCopy, 5> copies{};
                     unsigned pending = 0;
                     const auto flush = [&] {
@@ -2632,7 +2657,23 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
                         }
                         if (cacheable) {
                             const StutterTrace::SiteScope timing{StutterTrace::Site::VolumeHash};
-                            const auto digest = XXH3_128bits(guest.data(), guest_bytes);
+                            XXH128_hash_t digest;
+                            if (cpu_v10 && guest_bytes >= (8_MiB)) {
+                                // A fixed two-leaf digest independent of worker availability.
+                                // Both halves include all bytes, including sparse holes/padding.
+                                // The same 128-bit root is produced on the serial fallback.
+                                const size_t split = guest_bytes / 2;
+                                std::array<XXH128_hash_t, 2> leaves{};
+                                const bool parallel = run_two(
+                                    [&] { leaves[0] = XXH3_128bits(guest.data(), split); },
+                                    [&] { leaves[1] = XXH3_128bits(guest.data() + split, guest_bytes - split); });
+                                hash_parallel += parallel;
+                                const std::array<u64, 4> combined{
+                                    leaves[0].low64, leaves[0].high64, leaves[1].low64, leaves[1].high64};
+                                digest = XXH3_128bits(combined.data(), sizeof(combined));
+                            } else {
+                                digest = XXH3_128bits(guest.data(), guest_bytes);
+                            }
                             const std::array<u64, 2> hash{digest.low64, digest.high64};
                             const size_t index = next_hashes.size();
                             next_hashes.push_back(hash);
@@ -2648,9 +2689,25 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
                         const auto slot_offset = static_cast<size_t>(pending * slot_bytes);
                         {
                             const StutterTrace::SiteScope timing{StutterTrace::Site::VolumeUnswizzle};
-                            Tegra::Texture::UnswizzleTexture(staging->mapped_span.subspan(slot_offset, host_bytes),
-                                std::span<const u8>{guest.data(), guest_bytes}, bpp, tiles.width,
-                                tiles.height, depth, block.height, block.depth, stride_alignment, native);
+                            auto output = staging->mapped_span.subspan(slot_offset, host_bytes);
+                            const std::span<const u8> input{guest.data(), guest_bytes};
+                            const auto layout = VolumeCpu::Layout::Make(tiles.width, tiles.height, depth,
+                                bpp, block.height, block.depth, stride_alignment, native, guest_bytes, host_bytes);
+                            if (cpu_v10 && layout) {
+                                ++fast_decodes;
+                                if (depth >= 2 && host_bytes >= (8_MiB)) {
+                                    const u32 middle = depth / 2;
+                                    decode_parallel += run_two(
+                                        [&] { VolumeCpu::DecodeSlices(layout, output, input, 0, middle); },
+                                        [&] { VolumeCpu::DecodeSlices(layout, output, input, middle, depth); });
+                                } else {
+                                    VolumeCpu::DecodeSlices(layout, output, input, 0, depth);
+                                }
+                            } else {
+                                ++fallback_decodes;
+                                Tegra::Texture::UnswizzleTexture(output, input, bpp, tiles.width,
+                                    tiles.height, depth, block.height, block.depth, stride_alignment, native);
+                            }
                         }
                         copies[pending++] = BufferImageCopy{
                             .buffer_offset = slot_offset,
@@ -2690,6 +2747,12 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
                                  static_cast<unsigned long long>(slot_bytes),
                                  static_cast<unsigned long long>(uploaded_batches),
                                  static_cast<unsigned long long>(waits));
+                    std::fprintf(stderr, "EDEN_VOLUME_V10 addr=%llx fast=%llu fallback=%llu hash_parallel=%llu decode_parallel=%llu\n",
+                                 static_cast<unsigned long long>(image.gpu_addr),
+                                 static_cast<unsigned long long>(fast_decodes),
+                                 static_cast<unsigned long long>(fallback_decodes),
+                                 static_cast<unsigned long long>(hash_parallel),
+                                 static_cast<unsigned long long>(decode_parallel));
                     std::fprintf(stderr, "EDEN_VOLUME_V6_DONE addr=%llx full=%u staging=%llu\n",
                                  static_cast<unsigned long long>(image.gpu_addr), MapSizeBytes(image),
                                  static_cast<unsigned long long>(staging_bytes));
