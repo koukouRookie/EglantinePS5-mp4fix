@@ -49,6 +49,7 @@
 #include "texture_partial.h"
 #include "astc_policy.h"
 #include "video_core/texture_cache/util.h"
+#include "video_core/texture_cache/volume_upload_plan.h"
 #include "video_core/textures/decoders.h"
 
 #include "performance.h"
@@ -2564,8 +2565,18 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
                 if (largest_group != 0 && largest_group <= volume_budget &&
                     guest_group * groups == guest_total && guest_total <= image.guest_size_bytes &&
                     host_slice * tiles.depth == MapSizeBytes(image)) {
-                    const u64 batch_groups = (std::min)(groups, volume_budget / largest_group);
-                    const u64 staging_bytes = batch_groups * host_group;
+                    // Sparse read-only volumes benefit from smaller hash regions. Accumulate
+                    // changed regions in disjoint slots, then submit/wait once. The combined
+                    // staging size is never greater than the original 64 MiB staging budget.
+                    static const bool split_enabled = [] {
+                        const char* value = std::getenv("EDEN_MP4_V9_BATCH");
+                        return value == nullptr || value[0] != '0';
+                    }();
+                    const auto plan = VolumeUploadPlan::Make(groups, largest_group, volume_budget,
+                        split_enabled && True(image.flags & ImageFlagBits::Sparse));
+                    const u64 batch_groups = plan.groups_per_slot;
+                    const u64 slot_bytes = batch_groups * host_group;
+                    const u64 staging_bytes = slot_bytes * plan.slots;
                     std::vector<u8> guest(static_cast<size_t>(batch_groups * guest_group));
                     std::fprintf(stderr, "EDEN_VOLUME_V6_START addr=%llx full=%u staging=%llu batches=%llu sparse=%d\n",
                                  static_cast<unsigned long long>(image.gpu_addr), MapSizeBytes(image),
@@ -2590,6 +2601,19 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
                     }
                     std::optional<decltype(runtime.UploadStagingBuffer(size_t{}, true))> staging;
                     u64 reused_bytes = 0, uploaded_bytes = 0, reused_batches = 0, uploaded_batches = 0;
+                    u64 waits = 0;
+                    std::array<BufferImageCopy, 5> copies{};
+                    unsigned pending = 0;
+                    const auto flush = [&] {
+                        if (pending == 0) return;
+                        image.UploadMemory(*staging, std::span<const BufferImageCopy>{copies.data(), pending});
+                        {
+                            const StutterTrace::SiteScope timing{StutterTrace::Site::VolumeWait};
+                            runtime.Finish();
+                        }
+                        ++waits;
+                        pending = 0;
+                    };
                     LOG_INFO(HW_GPU, "EDEN_VOLUME_STAGING image={:#x} {}x{}x{} full={} MiB staging={} MiB batches={}",
                              image.gpu_addr, info.size.width, info.size.height, info.size.depth,
                              MapSizeBytes(image) >> 20, staging_bytes >> 20,
@@ -2601,9 +2625,13 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
                                                                        u64{tiles.depth - z}));
                         const size_t guest_bytes = static_cast<size_t>(count * guest_group);
                         const size_t host_bytes = static_cast<size_t>(depth * host_slice);
-                        gpu_memory->ReadBlockUnsafe(image.gpu_addr + group * guest_group,
-                                                    guest.data(), guest_bytes);
+                        {
+                            const StutterTrace::SiteScope timing{StutterTrace::Site::VolumeRead};
+                            gpu_memory->ReadBlockUnsafe(image.gpu_addr + group * guest_group,
+                                                        guest.data(), guest_bytes);
+                        }
                         if (cacheable) {
+                            const StutterTrace::SiteScope timing{StutterTrace::Site::VolumeHash};
                             const auto digest = XXH3_128bits(guest.data(), guest_bytes);
                             const std::array<u64, 2> hash{digest.low64, digest.high64};
                             const size_t index = next_hashes.size();
@@ -2617,25 +2645,29 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
                         if (!staging) {
                             staging.emplace(runtime.UploadStagingBuffer(static_cast<size_t>(staging_bytes), true));
                         }
-                        Tegra::Texture::UnswizzleTexture(staging->mapped_span.first(host_bytes),
-                            std::span<const u8>{guest.data(), guest_bytes}, bpp, tiles.width,
-                            tiles.height, depth, block.height, block.depth, stride_alignment, native);
-                        const std::array copies{BufferImageCopy{
-                            .buffer_offset = 0,
+                        const auto slot_offset = static_cast<size_t>(pending * slot_bytes);
+                        {
+                            const StutterTrace::SiteScope timing{StutterTrace::Site::VolumeUnswizzle};
+                            Tegra::Texture::UnswizzleTexture(staging->mapped_span.subspan(slot_offset, host_bytes),
+                                std::span<const u8>{guest.data(), guest_bytes}, bpp, tiles.width,
+                                tiles.height, depth, block.height, block.depth, stride_alignment, native);
+                        }
+                        copies[pending++] = BufferImageCopy{
+                            .buffer_offset = slot_offset,
                             .buffer_size = host_bytes,
                             .buffer_row_length = Common::AlignUp(info.size.width, u32{4}),
                             .buffer_image_height = Common::AlignUp(info.size.height, u32{4}),
                             .image_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1},
                             .image_offset = {0, 0, static_cast<s32>(z)},
                             .image_extent = {info.size.width, info.size.height, depth},
-                        }};
-                        image.UploadMemory(*staging, copies);
+                        };
                         uploaded_bytes += host_bytes;
                         ++uploaded_batches;
-                        // One bounded allocation; only changed batches submit and wait. A digest
-                        // hit needs neither staging nor a GPU wait. Never overwrite an in-flight copy.
-                        runtime.Finish();
+                        // Slots are not overwritten until the GPU has completed all copies.
+                        if (pending == plan.slots) flush();
                     }
+                    // A final partially occupied staging allocation must also drain before freeing.
+                    flush();
                     if (staging) {
                         runtime.FreeDeferredStagingBuffer(*staging);
                     }
@@ -2653,6 +2685,11 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
                                  static_cast<unsigned long long>(reused_bytes),
                                  static_cast<unsigned long long>(uploaded_batches),
                                  static_cast<unsigned long long>(reused_batches));
+                    std::fprintf(stderr, "EDEN_VOLUME_V9 addr=%llx slots=%u slot_bytes=%llu uploads=%llu waits=%llu\n",
+                                 static_cast<unsigned long long>(image.gpu_addr), plan.slots,
+                                 static_cast<unsigned long long>(slot_bytes),
+                                 static_cast<unsigned long long>(uploaded_batches),
+                                 static_cast<unsigned long long>(waits));
                     std::fprintf(stderr, "EDEN_VOLUME_V6_DONE addr=%llx full=%u staging=%llu\n",
                                  static_cast<unsigned long long>(image.gpu_addr), MapSizeBytes(image),
                                  static_cast<unsigned long long>(staging_bytes));

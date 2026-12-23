@@ -96,6 +96,10 @@ enum class Site : u8 {
     TextureDownload, ///< Image data downloaded while the caller waits for the host GPU
     SchedulerFinish, ///< Submitting and waiting for the host GPU to finish all of it
     MemoryFree,      ///< Device memory blocks given back to the driver
+    VolumeRead,       ///< Reading sparse/ordinary guest BC volume groups
+    VolumeHash,       ///< Checking volume content for reuse
+    VolumeUnswizzle,  ///< Decoding changed volume groups into the staging allocation
+    VolumeWait,       ///< Waiting for a group of volume copies
     Count,
 };
 
@@ -104,6 +108,7 @@ inline constexpr std::array<std::string_view, SiteCount> site_names{
     "memory_allocate", "staging_create", "buffer_create",    "buffer_delete",
     "buffer_collect",  "buffer_download", "image_create",    "image_delete",
     "texture_collect", "texture_download", "scheduler_finish", "memory_free",
+    "volume_read", "volume_hash", "volume_unswizzle", "volume_wait",
 };
 
 [[nodiscard]] inline bool ReadEnv() {

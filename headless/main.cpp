@@ -796,6 +796,15 @@ int main(int argc, char** argv) {
         }
         const char* user_dir = "user";
 #endif
+#if defined(PS5_NATIVE) && defined(EDEN_PS5_VULKAN)
+        // The existing per-frame trace distinguishes pipeline misses, fences, cache GC
+        // and other GPU work. Enable only for the MP4 test session, respecting env.txt.
+        const bool mp4_v9_trace = game_title == 0x010019A01E2F2000ULL &&
+            backend == Eden::GraphicsBackend::Vulkan &&
+            std::getenv("EDEN_NX2_STUTTER_TRACE") == nullptr;
+        if (mp4_v9_trace) setenv("EDEN_NX2_STUTTER_TRACE", "1", 1);
+        SCOPE_EXIT { if (mp4_v9_trace) unsetenv("EDEN_NX2_STUTTER_TRACE"); };
+#endif
         const auto passed = [&](const char* name) {
 #if defined(EDEN_DEV_PROFILE) && defined(PS5_NATIVE)
             Eden::Stall::Progress(name);
