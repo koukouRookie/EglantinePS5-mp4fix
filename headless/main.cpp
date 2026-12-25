@@ -91,6 +91,9 @@ extern "C" std::int64_t sceKernelGetDirectMemorySize();
 #include "mock_devices.h"
 #endif
 #include "common/fs/path_util.h"
+#if defined(__PROSPERO__)
+#include "common/av_sync.h"
+#endif
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -758,6 +761,13 @@ int main(int argc, char** argv) {
         const uint64_t game_title = 0;
 #endif
         Eden::session_title.store(game_title);
+#if defined(__PROSPERO__)
+        Eden::AvSync::Reset(backend == Eden::GraphicsBackend::Vulkan);
+        LOG_INFO(Frontend, "EDEN_AV_SYNC_V13 enabled={} manual_ms={} max_ms={}",
+                 Eden::AvSync::Enabled(),
+                 Eden::AvSync::manual_ms.load(std::memory_order_relaxed),
+                 Eden::AvSync::MaxDelayMs);
+#endif
         const unsigned cycles = game ? 1 : 3;
         const bool devices = EDEN_DEVICE_FRONTEND;
         if (game) {

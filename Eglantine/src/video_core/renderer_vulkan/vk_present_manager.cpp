@@ -12,6 +12,9 @@
 #include "video_core/renderer_vulkan/present/lsfg_common.h"
 #endif
 #include "video_core/renderer_vulkan/vk_present_manager.h"
+#if defined(__PROSPERO__)
+#include "common/av_sync.h"
+#endif
 #include "gpu_failure.h"
 #include "performance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -200,6 +203,9 @@ Frame* PresentManager::GetRenderFrame() {
     // Wait for the presentation to be finished so all frame resources are free
     frame->present_done.Wait();
     frame->present_done.Reset();
+#if defined(__PROSPERO__)
+    frame->av_requested = {}; // Reused and interpolated frames must not inherit a timestamp.
+#endif
 
     return frame;
 }
@@ -611,6 +617,19 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
 
     // Present
     swapchain.Present(render_semaphore);
+#if defined(__PROSPERO__)
+    if (frame->av_requested != Eden::AvSync::Stamp{} && !swapchain.IsOutDated()) {
+        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            Eden::AvSync::Clock::now() - frame->av_requested).count();
+        if (Eden::AvSync::Observe(elapsed_us) && (++av_measured_frames % 300 == 1)) {
+            LOG_INFO(Render_Vulkan,
+                     "EDEN_AV_SYNC_V13 real_frames={} present_us={} target_us={} manual_ms={}",
+                     av_measured_frames, elapsed_us,
+                     Eden::AvSync::TargetFrames() * 1000000ULL / Eden::AvSync::SampleRate,
+                     Eden::AvSync::manual_ms.load(std::memory_order_relaxed));
+        }
+    }
+#endif
 }
 
 } // namespace Vulkan

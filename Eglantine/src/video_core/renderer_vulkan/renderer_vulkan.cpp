@@ -5,6 +5,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#if defined(__PROSPERO__)
+#include "common/av_sync.h"
+#endif
 #include <array>
 #include <cstring>
 #include <memory>
@@ -222,6 +225,9 @@ RendererVulkan::~RendererVulkan() {
 }
 
 void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebuffers) {
+#if defined(__PROSPERO__)
+    const auto av_requested = Eden::AvSync::CurrentRequest();
+#endif
     const bool trace = Common::DkbFrameTrace::Enabled();
     const auto entered = trace ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
@@ -247,6 +253,10 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     }();
     const auto acquired = trace ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
+#if defined(__PROSPERO__)
+    // Only the real guest frame supplies an A/V measurement, not generated frames.
+    frame->av_requested = av_requested;
+#endif
 
     scheduler.RequestOutsideRenderPassOperationContext();
     blit_swapchain.DrawToFrame(device, rasterizer, frame, framebuffers,

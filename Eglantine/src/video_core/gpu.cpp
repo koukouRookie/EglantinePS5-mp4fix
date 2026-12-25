@@ -23,6 +23,9 @@
 #include <utility>
 
 #include "common/assert.h"
+#if defined(__PROSPERO__)
+#include "common/av_sync.h"
+#endif
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
@@ -460,6 +463,9 @@ struct GPU::Impl {
 
     void RequestComposite(std::vector<Tegra::FramebufferConfig>&& layers, std::vector<Service::Nvidia::NvFence>&& fences) {
         const size_t num_fences{fences.size()};
+#if defined(__PROSPERO__)
+        const auto av_requested = Eden::AvSync::CaptureRequest();
+#endif
         size_t current_request_counter{};
         if (num_fences != 0) {
             std::unique_lock<std::mutex> lk(request_swap_mutex);
@@ -474,13 +480,23 @@ struct GPU::Impl {
         }
         pending_composite_fence = RequestSyncOperation(
             [this, current_request_counter, num_fences, composite_layers = std::move(layers),
+#if defined(__PROSPERO__)
+             av_requested,
+#endif
              composite_fences = std::move(fences)] {
                 if (num_fences == 0) {
+#if defined(__PROSPERO__)
+                    const Eden::AvSync::CompositeScope av_scope{av_requested};
+#endif
                     renderer->Composite(composite_layers);
                     return;
                 }
                 auto& syncpoint_manager = system.Host1x().GetSyncpointManager();
-                const auto executer = [this, current_request_counter, composite_layers]() {
+                const auto executer = [this, current_request_counter, composite_layers
+#if defined(__PROSPERO__)
+                                       , av_requested
+#endif
+                ]() {
                     {
                         std::unique_lock<std::mutex> lk(request_swap_mutex);
                         if (--request_swap_counters[current_request_counter] != 0) {
@@ -488,6 +504,9 @@ struct GPU::Impl {
                         }
                         free_swap_counters.push_back(current_request_counter);
                     }
+#if defined(__PROSPERO__)
+                    const Eden::AvSync::CompositeScope av_scope{av_requested};
+#endif
                     renderer->Composite(composite_layers);
                 };
                 for (size_t i = 0; i < num_fences; i++) {

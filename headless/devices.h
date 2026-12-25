@@ -148,6 +148,7 @@ private:
     int handle = -1;
     std::atomic<bool> failed = false;
     bool in_flight = false;
+    bool reset_av_delay = true; // Protected by mutex, reset after pause/resume.
     u64 output_frames = 0;
     u64 nonzero_frames = 0;
     std::mutex mutex;
