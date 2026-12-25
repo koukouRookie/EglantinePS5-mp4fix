@@ -34,6 +34,25 @@ namespace Core {
 
 namespace {
 
+// A cold hint is advisory: never walk a synthetic or out-of-range device address.
+// Subtraction after checking address avoids overflow even for UINT64_MAX inputs.
+constexpr bool IsValidColdHintRange(u64 address, u64 size, u64 limit) noexcept {
+    return size != 0 && address < limit && size <= limit - address;
+}
+
+// Regression coverage for the Maxwell 36-bit device address space and the V11
+// cutscene fault (the page index reconstructed from the GPU crash registers).
+constexpr u64 ColdHintTestLimit = 1ULL << 36;
+static_assert(IsValidColdHintRange(0, 1, ColdHintTestLimit));
+static_assert(IsValidColdHintRange(ColdHintTestLimit - 4096, 4096, ColdHintTestLimit));
+static_assert(IsValidColdHintRange(ColdHintTestLimit - 1, 1, ColdHintTestLimit));
+static_assert(!IsValidColdHintRange(0, 0, ColdHintTestLimit));
+static_assert(!IsValidColdHintRange(ColdHintTestLimit, 1, ColdHintTestLimit));
+static_assert(!IsValidColdHintRange(ColdHintTestLimit - 1, 2, ColdHintTestLimit));
+static_assert(!IsValidColdHintRange(1, std::numeric_limits<u64>::max(), ColdHintTestLimit));
+static_assert(!IsValidColdHintRange(std::numeric_limits<u64>::max(), 1, ColdHintTestLimit));
+static_assert(!IsValidColdHintRange(0xffffff08434ef000ULL, 0x20000, ColdHintTestLimit));
+
 class MultiAddressContainer {
 public:
     MultiAddressContainer() = default;
@@ -213,14 +232,38 @@ template <typename Traits>
 DeviceMemoryManager<Traits>::~DeviceMemoryManager() = default;
 
 template <typename Traits>
+bool DeviceMemoryManager<Traits>::CanHintCold(DAddr address, size_t size) const {
+    // Use the actual backing table's extent, which also accounts for its page size.
+    const u64 limit = static_cast<u64>(tracked_entries.size()) << Memory::YUZU_PAGEBITS;
+    if (IsValidColdHintRange(address, size, limit)) {
+        return true;
+    }
+    if (size != 0) {
+        static std::atomic<u64> rejected{};
+        const u64 count = rejected.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count <= 8 || (count & (count - 1)) == 0) {
+            LOG_WARNING(HW_Memory,
+                        "EDEN_COLD_HINT_V12 rejected={} address={:#x} size={:#x} limit={:#x}",
+                        count, address, size, limit);
+        }
+    }
+    return false;
+}
+
+template <typename Traits>
 void DeviceMemoryManager<Traits>::HintCold(DAddr address, size_t size) {
+    // Revalidate at consumption, even if a cache checked the range before enqueueing.
+    if (!CanHintCold(address, size)) {
+        return;
+    }
     struct Run {
         u64 physical_offset;
         VAddr virtual_address; ///< 0: no CPU mapping known
         u64 size;
     };
     std::vector<Run> runs;
-    const size_t page_end = Common::DivCeil(address + size, Memory::YUZU_PAGESIZE);
+    // CanHintCold guarantees a nonempty range and an in-bounds exclusive end.
+    const size_t page_end = ((address + size - 1) >> Memory::YUZU_PAGEBITS) + 1;
     for (size_t page = address >> Memory::YUZU_PAGEBITS; page < page_end; ++page) {
         const u32 compressed = tracked_entries[page].compressed_physical_ptr;
         if (compressed == 0) {

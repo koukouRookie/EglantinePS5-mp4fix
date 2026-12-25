@@ -2508,9 +2508,12 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
         if (True(image.flags & ImageFlagBits::Sparse)) {
             // Non-contiguous: each mapped piece (title 1 maps its own memory into these).
             ForEachSparseSegment(image, [&](GPUVAddr, DAddr address, size_t size) {
-                uploaded_ranges.emplace_back(address, size);
+                if (device_memory.CanHintCold(address, size)) {
+                    uploaded_ranges.emplace_back(address, size);
+                }
             });
-        } else {
+        } else if (device_memory.CanHintCold(image.cpu_addr, image.guest_size_bytes)) {
+            // ImageCpuAddress may return a synthetic address with no actual CPU backing.
             uploaded_ranges.emplace_back(image.cpu_addr, image.guest_size_bytes);
         }
     }

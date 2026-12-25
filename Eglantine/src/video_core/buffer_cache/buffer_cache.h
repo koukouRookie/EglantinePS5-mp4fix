@@ -3983,7 +3983,7 @@ void BufferCache<P>::MappedUploadMemory([[maybe_unused]] Buffer& buffer,
             device_memory.ReadBlockUnsafe(device_addr, src_pointer, copy.size);
             // Large uploads are mostly geometry the host GPU now has its own copy of: TickFrame
             // marks their guest memory cold (see TextureCache::RefreshContents).
-            if (copy.size >= 256_KiB) {
+            if (copy.size >= 256_KiB && device_memory.CanHintCold(device_addr, copy.size)) {
                 uploaded_buffer_ranges.emplace_back(device_addr, copy.size);
             }
             // Apply the staging offset

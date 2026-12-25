@@ -58,6 +58,9 @@ public:
     /// Marks the memory behind [address, address + size) cold (Common::HostMemory::HintCold),
     /// from a low-priority thread: data the host GPU has its own copy of, e.g. uploaded textures.
     void HintCold(DAddr address, size_t size);
+    /// Validate an advisory cold range before a cache queues it. Invalid nonempty
+    /// ranges are logged with rate limiting; HintCold independently revalidates.
+    [[nodiscard]] bool CanHintCold(DAddr address, size_t size) const;
 
     DAddr Allocate(size_t size);
     void AllocateFixed(DAddr start, size_t size);
