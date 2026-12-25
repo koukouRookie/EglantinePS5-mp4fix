@@ -2405,3 +2405,15 @@ msgstr "스왑 파일"
 #: pe/ui/game_options.cpp, pe/ui/settings.cpp
 msgid "A game short of memory may write some of it to the console's storage: up to 8 GiB a day, which wears the flash. Off, a game that runs out of memory ends."
 msgstr "메모리가 부족한 게임은 일부를 본체 저장 공간에 기록할 수 있습니다: 하루 최대 8 GiB이며 플래시 메모리가 마모됩니다. 끄면 메모리가 부족한 게임은 종료됩니다."
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anti-aliasing"
+msgstr "안티앨리어싱"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anisotropic filtering"
+msgstr "이방성 필터링"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Game default"
+msgstr "게임 기본값"

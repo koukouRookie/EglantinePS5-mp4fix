@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <numeric>
 #include <cstdlib>
+#include <cstdio>
 #include <limits>
 #include <map>
 #include <vector>
@@ -19,6 +20,13 @@
 #include <utility>
 #include "common/container/unordered_map.h"
 #include <boost/container/small_vector.hpp>
+#if defined(__PROSPERO__)
+#include <latch>
+#include "video_core/textures/workers.h"
+#include "video_core/texture_cache/volume_cpu.h"
+#define XXH_INLINE_ALL
+#include <xxhash.h>
+#endif
 
 #include "common/alignment.h"
 #include "common/memory_detect.h"
@@ -44,6 +52,7 @@
 #include "texture_partial.h"
 #include "astc_policy.h"
 #include "video_core/texture_cache/util.h"
+#include "video_core/texture_cache/volume_upload_plan.h"
 #include "video_core/textures/decoders.h"
 
 #include "performance.h"
@@ -2365,7 +2374,25 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
 
     const bool gpu_unswizzle_enabled = Settings::values.gpu_unswizzle_enabled.GetValue();
 
-    if (gpu_unswizzle_enabled &&
+    // PS5: async unswizzle pins a buffer of the entire volume size in TickAsyncUnswizzle.
+    // Route the large, single-mip compressed volumes through the bounded CPU upload instead.
+    bool bounded_volume_upload = false;
+#if defined(__PROSPERO__)
+    if constexpr (std::is_same_v<Runtime, Vulkan::TextureCacheRuntime>) {
+        bounded_volume_upload = image.info.type == ImageType::e3D &&
+                                IsPixelFormatBCn(image.info.format) &&
+                                image.info.resources.levels == 1 &&
+                                image.info.resources.layers == 1 &&
+                                MapSizeBytes(image) >= 64_MiB;
+        if (bounded_volume_upload) {
+            std::fprintf(stderr, "EDEN_VOLUME_V6_ROUTE addr=%llx full=%u flags=%08x sparse=%d async=%d\n",
+                         static_cast<unsigned long long>(image.gpu_addr), MapSizeBytes(image),
+                         static_cast<u32>(image.flags),
+                         int(True(image.flags & ImageFlagBits::Sparse)), int(gpu_unswizzle_enabled));
+        }
+    }
+#endif
+    if (!bounded_volume_upload && gpu_unswizzle_enabled &&
         IsPixelFormatBCn(image.info.format) &&
         image.info.type == ImageType::e3D &&
         image.info.resources.levels == 1 &&
@@ -2467,6 +2494,7 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
     if (stored) {
         runtime.InsertUploadMemoryBarrier();
     } else if (!UploadInChunks(image)) {
+        image.InvalidateVolumeUploadHashes();
         auto staging = runtime.UploadStagingBuffer(MapSizeBytes(image));
         UploadImageContents(image, staging);
         runtime.InsertUploadMemoryBarrier();
@@ -2480,9 +2508,12 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
         if (True(image.flags & ImageFlagBits::Sparse)) {
             // Non-contiguous: each mapped piece (title 1 maps its own memory into these).
             ForEachSparseSegment(image, [&](GPUVAddr, DAddr address, size_t size) {
-                uploaded_ranges.emplace_back(address, size);
+                if (device_memory.CanHintCold(address, size)) {
+                    uploaded_ranges.emplace_back(address, size);
+                }
             });
-        } else {
+        } else if (device_memory.CanHintCold(image.cpu_addr, image.guest_size_bytes)) {
+            // ImageCpuAddress may return a synthetic address with no actual CPU backing.
             uploaded_ranges.emplace_back(image.cpu_addr, image.guest_size_bytes);
         }
     }
@@ -2497,6 +2528,258 @@ bool TextureCache<P>::UploadInChunks(Image& image) {
     constexpr ImageFlagBits excluded = ImageFlagBits::Sparse | ImageFlagBits::Converted |
                                        ImageFlagBits::AcceleratedUpload | ImageFlagBits::Unbacked |
                                        ImageFlagBits::TrimmedLevels;
+#if defined(__PROSPERO__)
+    // PS5: compressed lighting volumes (e.g. 1664x448x1344 BC1/BC6H) can be
+    // hundreds of MiB each. Uploading several whole volumes in one submission keeps
+    // all of their staging allocations alive. Copy complete block-depth groups instead,
+    // using one small pinned staging allocation and waiting before overwriting it.
+    // Never force a submit inside StagingBufferPool::Request: other callers may still
+    // be recording commands that reference a staging buffer from the current tick.
+    if constexpr (std::is_same_v<Runtime, Vulkan::TextureCacheRuntime>) {
+        const auto& info = image.info;
+        constexpr u64 volume_budget = 64_MiB;
+        // Sparse here means non-contiguous guest memory, not a sparse Vulkan image.
+        // ReadBlockUnsafe walks guest pages and zero-fills holes, just as the full upload does.
+        // Keep the host-sparse/converted/trimmed paths excluded.
+        constexpr auto volume_excluded = (excluded & ~ImageFlagBits::Sparse) |
+                                         ImageFlagBits::Rescaled | ImageFlagBits::SparseLayers |
+                                         ImageFlagBits::SparseTiles;
+        const bool large_volume = info.type == ImageType::e3D && MapSizeBytes(image) >= min_size;
+        if (large_volume &&
+            info.resources.layers == 1 && info.resources.levels == 1 && info.num_samples == 1 &&
+            IsPixelFormatBCn(info.format) && False(image.flags & volume_excluded)) {
+            const auto swizzle = FullUploadSwizzles(info).front();
+            const auto tiles = swizzle.num_tiles;
+            const auto block = swizzle.block;
+            const u32 bpp = VideoCore::Surface::BytesPerBlock(info.format);
+            const u32 stride_alignment = CalculateLevelStrideAlignment(info, 0);
+            // Validate the layout before touching the destination. The swizzler's Z groups
+            // are contiguous, including padding in the last group. Reject layouts whose
+            // actual mip size disagrees with that geometry and retain the original path.
+            if (block.width == 0 && block.height == info.block.height && block.height < 8 &&
+                block.depth < 8 && stride_alignment < 16 && tiles.depth > 0) {
+                const u32 group_depth = 1U << block.depth;
+                const u64 stride = Common::AlignUpLog2(u64{tiles.width}, stride_alignment) * bpp;
+                const u64 gobs_x = Common::DivCeil(stride, u64{64});
+                const u64 bands = Common::DivCeil(u64{tiles.height}, u64{8} << block.height);
+                const u64 guest_group = gobs_x * bands * (u64{512} << (block.height + block.depth));
+                const u64 host_slice = u64{tiles.width} * tiles.height * bpp;
+                const u64 host_group = host_slice * group_depth;
+                const u64 groups = Common::DivCeil(u64{tiles.depth}, u64{group_depth});
+                const u64 largest_group = (std::max)(guest_group, host_group);
+                const u64 guest_total = CalculateMipLevelSizes(info)[0];
+                if (largest_group != 0 && largest_group <= volume_budget &&
+                    guest_group * groups == guest_total && guest_total <= image.guest_size_bytes &&
+                    host_slice * tiles.depth == MapSizeBytes(image)) {
+                    // Sparse read-only volumes benefit from smaller hash regions. Accumulate
+                    // changed regions in disjoint slots, then submit/wait once. The combined
+                    // staging size is never greater than the original 64 MiB staging budget.
+                    static const bool split_enabled = [] {
+                        const char* value = std::getenv("EDEN_MP4_V9_BATCH");
+                        return value == nullptr || value[0] != '0';
+                    }();
+                    const auto plan = VolumeUploadPlan::Make(groups, largest_group, volume_budget,
+                        split_enabled && True(image.flags & ImageFlagBits::Sparse));
+                    const u64 batch_groups = plan.groups_per_slot;
+                    const u64 slot_bytes = batch_groups * host_group;
+                    const u64 staging_bytes = slot_bytes * plan.slots;
+                    std::vector<u8> guest(static_cast<size_t>(batch_groups * guest_group));
+                    std::fprintf(stderr, "EDEN_VOLUME_V6_START addr=%llx full=%u staging=%llu batches=%llu sparse=%d\n",
+                                 static_cast<unsigned long long>(image.gpu_addr), MapSizeBytes(image),
+                                 static_cast<unsigned long long>(staging_bytes),
+                                 static_cast<unsigned long long>(Common::DivCeil(groups, batch_groups)),
+                                 int(True(image.flags & ImageFlagBits::Sparse)));
+                    // Only compare digests for a still-live, read-only host image. Sparse guest
+                    // remaps are deliberately NOT assumed unchanged: every byte (holes read as
+                    // zero) is read and hashed again, including padding. Aliases, GPU writes,
+                    // scaling and async work all disable reuse. The cache belongs to ImageBase.
+                    const bool native = gpu_memory->UsesNativeTiling();
+                    const bool cacheable = True(image.flags & ImageFlagBits::Sparse) &&
+                        False(image.flags & (ImageFlagBits::GpuModified | ImageFlagBits::Alias |
+                                             ImageFlagBits::IsDecoding)) &&
+                        image.aliased_images.empty() && !image.HasScaled();
+                    const size_t num_batches = static_cast<size_t>(Common::DivCeil(groups, batch_groups));
+                    const bool compare = cacheable && image.volume_hash_tick == image.modification_tick &&
+                        image.volume_hash_native == native && image.volume_batch_hashes.size() == num_batches;
+                    std::vector<std::array<u64, 2>> next_hashes;
+                    if (cacheable) {
+                        next_hashes.reserve(num_batches);
+                    }
+                    std::optional<decltype(runtime.UploadStagingBuffer(size_t{}, true))> staging;
+                    u64 reused_bytes = 0, uploaded_bytes = 0, reused_batches = 0, uploaded_batches = 0;
+                    u64 waits = 0;
+                    u64 hash_parallel = 0, decode_parallel = 0, fast_decodes = 0, fallback_decodes = 0;
+                    static const bool cpu_v10 = [] {
+                        const char* value = std::getenv("EDEN_MP4_V10_CPU");
+                        return value == nullptr || value[0] != '0';
+                    }();
+                    // The guest snapshot is owned by this upload. A worker only reads it,
+                    // and writes its own disjoint output range. Never queue behind a busy
+                    // pool, never hold a job past this batch or a staging-buffer reuse.
+                    const auto run_two = [](auto&& first, auto&& second) {
+                        std::latch done{1};
+                        if (!Tegra::Texture::GetThreadWorkers().TryQueueWork([&] {
+                            first();
+                            done.count_down();
+                        })) {
+                            first();
+                            second();
+                            return false;
+                        }
+                        second();
+                        done.wait();
+                        return true;
+                    };
+                    std::array<BufferImageCopy, 5> copies{};
+                    unsigned pending = 0;
+                    const auto flush = [&] {
+                        if (pending == 0) return;
+                        image.UploadMemory(*staging, std::span<const BufferImageCopy>{copies.data(), pending});
+                        {
+                            const StutterTrace::SiteScope timing{StutterTrace::Site::VolumeWait};
+                            runtime.Finish();
+                        }
+                        ++waits;
+                        pending = 0;
+                    };
+                    LOG_INFO(HW_GPU, "EDEN_VOLUME_STAGING image={:#x} {}x{}x{} full={} MiB staging={} MiB batches={}",
+                             image.gpu_addr, info.size.width, info.size.height, info.size.depth,
+                             MapSizeBytes(image) >> 20, staging_bytes >> 20,
+                             Common::DivCeil(groups, batch_groups));
+                    for (u64 group = 0; group < groups; group += batch_groups) {
+                        const u64 count = (std::min)(batch_groups, groups - group);
+                        const u32 z = static_cast<u32>(group * group_depth);
+                        const u32 depth = static_cast<u32>((std::min)(count * group_depth,
+                                                                       u64{tiles.depth - z}));
+                        const size_t guest_bytes = static_cast<size_t>(count * guest_group);
+                        const size_t host_bytes = static_cast<size_t>(depth * host_slice);
+                        {
+                            const StutterTrace::SiteScope timing{StutterTrace::Site::VolumeRead};
+                            gpu_memory->ReadBlockUnsafe(image.gpu_addr + group * guest_group,
+                                                        guest.data(), guest_bytes);
+                        }
+                        if (cacheable) {
+                            const StutterTrace::SiteScope timing{StutterTrace::Site::VolumeHash};
+                            XXH128_hash_t digest;
+                            if (cpu_v10 && guest_bytes >= (8_MiB)) {
+                                // A fixed two-leaf digest independent of worker availability.
+                                // Both halves include all bytes, including sparse holes/padding.
+                                // The same 128-bit root is produced on the serial fallback.
+                                const size_t split = guest_bytes / 2;
+                                std::array<XXH128_hash_t, 2> leaves{};
+                                const bool parallel = run_two(
+                                    [&] { leaves[0] = XXH3_128bits(guest.data(), split); },
+                                    [&] { leaves[1] = XXH3_128bits(guest.data() + split, guest_bytes - split); });
+                                hash_parallel += parallel;
+                                const std::array<u64, 4> combined{
+                                    leaves[0].low64, leaves[0].high64, leaves[1].low64, leaves[1].high64};
+                                digest = XXH3_128bits(combined.data(), sizeof(combined));
+                            } else {
+                                digest = XXH3_128bits(guest.data(), guest_bytes);
+                            }
+                            const std::array<u64, 2> hash{digest.low64, digest.high64};
+                            const size_t index = next_hashes.size();
+                            next_hashes.push_back(hash);
+                            if (compare && image.volume_batch_hashes[index] == hash) {
+                                reused_bytes += host_bytes;
+                                ++reused_batches;
+                                continue;
+                            }
+                        }
+                        if (!staging) {
+                            staging.emplace(runtime.UploadStagingBuffer(static_cast<size_t>(staging_bytes), true));
+                        }
+                        const auto slot_offset = static_cast<size_t>(pending * slot_bytes);
+                        {
+                            const StutterTrace::SiteScope timing{StutterTrace::Site::VolumeUnswizzle};
+                            auto output = staging->mapped_span.subspan(slot_offset, host_bytes);
+                            const std::span<const u8> input{guest.data(), guest_bytes};
+                            const auto layout = VolumeCpu::Layout::Make(tiles.width, tiles.height, depth,
+                                bpp, block.height, block.depth, stride_alignment, native, guest_bytes, host_bytes);
+                            if (cpu_v10 && layout) {
+                                ++fast_decodes;
+                                if (depth >= 2 && host_bytes >= (8_MiB)) {
+                                    const u32 middle = depth / 2;
+                                    decode_parallel += run_two(
+                                        [&] { VolumeCpu::DecodeSlices(layout, output, input, 0, middle); },
+                                        [&] { VolumeCpu::DecodeSlices(layout, output, input, middle, depth); });
+                                } else {
+                                    VolumeCpu::DecodeSlices(layout, output, input, 0, depth);
+                                }
+                            } else {
+                                ++fallback_decodes;
+                                Tegra::Texture::UnswizzleTexture(output, input, bpp, tiles.width,
+                                    tiles.height, depth, block.height, block.depth, stride_alignment, native);
+                            }
+                        }
+                        copies[pending++] = BufferImageCopy{
+                            .buffer_offset = slot_offset,
+                            .buffer_size = host_bytes,
+                            .buffer_row_length = Common::AlignUp(info.size.width, u32{4}),
+                            .buffer_image_height = Common::AlignUp(info.size.height, u32{4}),
+                            .image_subresource = {.base_level = 0, .base_layer = 0, .num_layers = 1},
+                            .image_offset = {0, 0, static_cast<s32>(z)},
+                            .image_extent = {info.size.width, info.size.height, depth},
+                        };
+                        uploaded_bytes += host_bytes;
+                        ++uploaded_batches;
+                        // Slots are not overwritten until the GPU has completed all copies.
+                        if (pending == plan.slots) flush();
+                    }
+                    // A final partially occupied staging allocation must also drain before freeing.
+                    flush();
+                    if (staging) {
+                        runtime.FreeDeferredStagingBuffer(*staging);
+                    }
+                    if (cacheable) {
+                        image.volume_batch_hashes = std::move(next_hashes);
+                        image.volume_hash_tick = image.modification_tick;
+                        image.volume_hash_native = native;
+                    } else {
+                        image.InvalidateVolumeUploadHashes();
+                    }
+                    runtime.InsertUploadMemoryBarrier();
+                    std::fprintf(stderr, "EDEN_VOLUME_V7_RESULT addr=%llx compared=%d cacheable=%d uploaded=%llu reused=%llu batches=%llu reused_batches=%llu\n",
+                                 static_cast<unsigned long long>(image.gpu_addr), int(compare), int(cacheable),
+                                 static_cast<unsigned long long>(uploaded_bytes),
+                                 static_cast<unsigned long long>(reused_bytes),
+                                 static_cast<unsigned long long>(uploaded_batches),
+                                 static_cast<unsigned long long>(reused_batches));
+                    std::fprintf(stderr, "EDEN_VOLUME_V9 addr=%llx slots=%u slot_bytes=%llu uploads=%llu waits=%llu\n",
+                                 static_cast<unsigned long long>(image.gpu_addr), plan.slots,
+                                 static_cast<unsigned long long>(slot_bytes),
+                                 static_cast<unsigned long long>(uploaded_batches),
+                                 static_cast<unsigned long long>(waits));
+                    std::fprintf(stderr, "EDEN_VOLUME_V10 addr=%llx fast=%llu fallback=%llu hash_parallel=%llu decode_parallel=%llu\n",
+                                 static_cast<unsigned long long>(image.gpu_addr),
+                                 static_cast<unsigned long long>(fast_decodes),
+                                 static_cast<unsigned long long>(fallback_decodes),
+                                 static_cast<unsigned long long>(hash_parallel),
+                                 static_cast<unsigned long long>(decode_parallel));
+                    std::fprintf(stderr, "EDEN_VOLUME_V6_DONE addr=%llx full=%u staging=%llu\n",
+                                 static_cast<unsigned long long>(image.gpu_addr), MapSizeBytes(image),
+                                 static_cast<unsigned long long>(staging_bytes));
+                    return true;
+                }
+                std::fprintf(stderr, "EDEN_VOLUME_V6_SKIP geometry addr=%llx group=%llu guest_calc=%llu guest_mip=%llu guest_image=%u host_calc=%llu map=%u\n",
+                             static_cast<unsigned long long>(image.gpu_addr),
+                             static_cast<unsigned long long>(largest_group),
+                             static_cast<unsigned long long>(guest_group * groups),
+                             static_cast<unsigned long long>(guest_total), image.guest_size_bytes,
+                             static_cast<unsigned long long>(host_slice * tiles.depth), MapSizeBytes(image));
+            } else {
+                std::fprintf(stderr, "EDEN_VOLUME_V6_SKIP layout addr=%llx block=%u,%u,%u height=%u align=%u depth=%u\n",
+                             static_cast<unsigned long long>(image.gpu_addr), block.width, block.height,
+                             block.depth, info.block.height, stride_alignment, tiles.depth);
+            }
+        } else if (large_volume) {
+            std::fprintf(stderr, "EDEN_VOLUME_V6_SKIP flags_or_format addr=%llx flags=%08x excluded=%08x format=%u layers=%d levels=%d samples=%u map=%u\n",
+                         static_cast<unsigned long long>(image.gpu_addr), static_cast<u32>(image.flags),
+                         static_cast<u32>(image.flags & volume_excluded), static_cast<u32>(info.format),
+                         int(info.resources.layers), int(info.resources.levels), u32(info.num_samples), MapSizeBytes(image));
+        }
+    }
+#endif
     if (True(image.flags & excluded) || image.info.type != ImageType::e2D ||
         MapSizeBytes(image) < min_size) {
         return false;
@@ -2945,6 +3228,7 @@ bool TextureCache<P>::ImageCanRescale(ImageBase& image) {
 
 template <class P>
 void TextureCache<P>::InvalidateScale(Image& image) {
+    image.InvalidateVolumeUploadHashes();
     // Its views are deleted: a fast draw delta draw keeping one must not follow.
     VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Invalidation);
     ++scale_epoch;
@@ -4528,6 +4812,7 @@ void TextureCache<P>::RemoveFramebuffers(std::span<const ImageViewId> removed_vi
 
 template <class P>
 void TextureCache<P>::MarkModification(ImageBase& image) noexcept {
+    image.InvalidateVolumeUploadHashes();
     if (False(image.flags & ImageFlagBits::GpuModified)) {
         ArmImageReadTraps(image);
     }
@@ -4637,6 +4922,7 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
     }
     Image& image = slot_images[image_id];
     if (invalidate) {
+        image.InvalidateVolumeUploadHashes();
         image.flags &= ~(ImageFlagBits::CpuModified | ImageFlagBits::GpuModified);
         if (False(image.flags & ImageFlagBits::Tracked)) {
             TrackImage(image, image_id);
@@ -4702,6 +4988,7 @@ void TextureCache<P>::PrepareImageView(ImageViewId image_view_id, bool is_modifi
 template <class P>
 void TextureCache<P>::CopyImage(ImageId dst_id, ImageId src_id, std::vector<ImageCopy> copies) {
     Image& dst = slot_images[dst_id];
+    dst.InvalidateVolumeUploadHashes();
     Image& src = slot_images[src_id];
     if (True(dst.flags & ImageFlagBits::UnwrittenSparse) ||
         True(src.flags & ImageFlagBits::UnwrittenSparse)) {

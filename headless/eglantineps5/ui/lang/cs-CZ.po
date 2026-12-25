@@ -2405,3 +2405,15 @@ msgstr "ODKLÁDACÍ SOUBOR"
 #: pe/ui/game_options.cpp, pe/ui/settings.cpp
 msgid "A game short of memory may write some of it to the console's storage: up to 8 GiB a day, which wears the flash. Off, a game that runs out of memory ends."
 msgstr "Hra, které dochází paměť, může její část zapsat na úložiště konzole: až 8 GiB denně, což opotřebovává paměť flash. Když je vypnuto, hra, které dojde paměť, skončí."
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anti-aliasing"
+msgstr "Vyhlazování hran"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anisotropic filtering"
+msgstr "Anizotropní filtrování"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Game default"
+msgstr "Výchozí nastavení hry"

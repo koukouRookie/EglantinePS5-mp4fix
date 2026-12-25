@@ -2405,3 +2405,15 @@ msgstr "VÄXLINGSFIL"
 #: pe/ui/game_options.cpp, pe/ui/settings.cpp
 msgid "A game short of memory may write some of it to the console's storage: up to 8 GiB a day, which wears the flash. Off, a game that runs out of memory ends."
 msgstr "Ett spel som har ont om minne kan skriva en del av det till konsolens lagring: upp till 8 GiB per dag, vilket sliter på flashminnet. Av: Ett spel som får slut på minne avslutas."
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anti-aliasing"
+msgstr "Kantutjämning"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anisotropic filtering"
+msgstr "Anisotropisk filtrering"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Game default"
+msgstr "Spelets standard"

@@ -315,6 +315,38 @@ int main() {
     game = Eden::LoadGameSettings(racer, file);
     assert(game.renderer == -1 && game.resolution == 4 && game.upscaling_filter == -1);
     assert(!Eden::SaveGameSettings(0, {}, file) && !Eden::SaveGameSettings(racer, {2, -1, -1}, file));
+    // AA/AF: previous defaults, global round trip, per-game override and reset.
+    {
+        auto quality = Eden::LoadPreferences(file);
+        assert(quality.anti_aliasing == Eden::kDefaultAntiAliasing);
+        assert(quality.anisotropic_filtering == Eden::kDefaultAnisotropy);
+        quality.anti_aliasing = 2;
+        quality.anisotropic_filtering = 4;
+        assert(Eden::SavePreferences(quality, file));
+        assert(Eden::LoadPreferences(file).anti_aliasing == 2);
+        assert(Eden::LoadPreferences(file).anisotropic_filtering == 4);
+        assert(Eden::PreferencesFor(racer, file).anti_aliasing == 2);
+        auto own = Eden::LoadGameSettings(racer, file);
+        own.anti_aliasing = 0;
+        own.anisotropic_filtering = 5;
+        assert(Eden::SaveGameSettings(racer, own, file));
+        assert(Eden::PreferencesFor(racer, file).anti_aliasing == 0);
+        assert(Eden::PreferencesFor(racer, file).anisotropic_filtering == 5);
+        assert(Eden::PreferencesFor(quest, file).anti_aliasing == 2);
+        assert(Eden::PreferencesFor(quest, file).anisotropic_filtering == 4);
+        own.anti_aliasing = 3;
+        assert(!Eden::SaveGameSettings(racer, own, file));
+        own.anti_aliasing = -1;
+        own.anisotropic_filtering = -1;
+        assert(Eden::SaveGameSettings(racer, own, file));
+        assert(Eden::PreferencesFor(racer, file).anti_aliasing == 2);
+        assert(Eden::PreferencesFor(racer, file).anisotropic_filtering == 4);
+        quality.anisotropic_filtering = 6;
+        assert(!Eden::SavePreferences(quality, file));
+        quality.anti_aliasing = Eden::kDefaultAntiAliasing;
+        quality.anisotropic_filtering = Eden::kDefaultAnisotropy;
+        assert(Eden::SavePreferences(quality, file));
+    }
     // The same for the refresh rate.
     assert(game.refresh == -1);
     assert(Eden::SaveGameSettings(racer, {-1, 4, -1, 1}, file));

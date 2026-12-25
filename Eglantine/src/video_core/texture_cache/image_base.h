@@ -122,6 +122,19 @@ struct ImageBase {
     /// first checks that the guest's bytes are still the ones the key was taken from.
     bool astc_store_loaded = false;
 
+#if defined(__PROSPERO__)
+    // PS5 sparse BC volumes: digests describe the contents of THIS host image, never a GPU
+    // address alone. A newly allocated image starts empty, even if the guest VA is reused.
+    std::vector<std::array<u64, 2>> volume_batch_hashes;
+    u64 volume_hash_tick = 0;
+    bool volume_hash_native = false;
+#endif
+    void InvalidateVolumeUploadHashes() noexcept {
+#if defined(__PROSPERO__)
+        volume_batch_hashes.clear();
+#endif
+    }
+
     /// The channel and GPU address space whose page table RegisterImage put the image in.
     size_t channel = 0;
     size_t address_space = 0;

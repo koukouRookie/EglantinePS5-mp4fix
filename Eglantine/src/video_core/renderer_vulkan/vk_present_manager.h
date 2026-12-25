@@ -7,6 +7,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <exception>
@@ -39,6 +40,9 @@ struct Frame {
     vk::Semaphore render_ready;
     vk::Fence present_done;
     bool storage_capable{};
+#if defined(__PROSPERO__)
+    std::chrono::steady_clock::time_point av_requested{};
+#endif
 };
 
 class PresentManager {
@@ -108,6 +112,9 @@ private:
     bool blit_supported;
     bool storage_supported;
     bool use_present_thread;
+#if defined(__PROSPERO__)
+    std::uint64_t av_measured_frames{};
+#endif
     std::atomic<std::size_t> image_count{};
     std::atomic<std::size_t> swapchain_image_count{};
     std::atomic<VkFormat> swapchain_image_format{};

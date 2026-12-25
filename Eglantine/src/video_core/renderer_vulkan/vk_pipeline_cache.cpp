@@ -1136,6 +1136,11 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     if (title_id == 0) {
         return;
     }
+#if defined(__PROSPERO__)
+    const char* retain = std::getenv("EDEN_MP4_V10_PIPELINES");
+    mp4_retain_pipelines = title_id == 0x010019A01E2F2000ULL &&
+        (retain == nullptr || retain[0] != '0');
+#endif
     if (!pipeline_cache_filename.empty()) {
         StopBackgroundJobs();
         serialization_thread.WaitForRequests();
@@ -2220,6 +2225,15 @@ void PipelineCache::EvictUnusedPipelines() {
     constexpr size_t MaxUnusedPrebuiltPipelines = 2000;
     size_t kept_prebuilt = 0;
     size_t evicted = 0;
+    // MP4 repeatedly revisits graphics pipelines. Retain at most 128 additional
+    // recently used ones, for at most twice the normal age, only with ample pool
+    // headroom. Unknown/short memory always follows the unmodified eviction path.
+    size_t kept_mp4 = 0;
+    constexpr size_t Mp4ExtraPipelines = 128;
+    const auto free_probe = ::Eden::Performance::graphics_memory_free.load(std::memory_order_relaxed);
+    const bool retain_mp4 = mp4_retain_pipelines && free_probe &&
+        !::Eden::Performance::GraphicsMemoryIsShort() && free_probe() >= (u64{2560} << 20);
+    const u64 mp4_cutoff = frame_count > 2 * EvictAfterFrames ? frame_count - 2 * EvictAfterFrames : 0;
     for (auto it = graphics_cache.begin(); it != graphics_cache.end();) {
         GraphicsPipeline* const pipeline = it->second.get();
         if (pipeline == nullptr || pipeline == current_pipeline || !pipeline->IsBuilt() ||
@@ -2237,6 +2251,12 @@ void PipelineCache::EvictUnusedPipelines() {
             ++it;
             continue;
         }
+        if (retain_mp4 && pipeline->WasUsed() && pipeline->LastUse() >= mp4_cutoff &&
+            kept_mp4 < Mp4ExtraPipelines) {
+            ++kept_mp4;
+            ++it;
+            continue;
+        }
         if (used_this_session.erase(pipeline) != 0) {
             used_and_evicted.insert(it->first.Hash());
         }
@@ -2244,6 +2264,10 @@ void PipelineCache::EvictUnusedPipelines() {
         evicted_pipelines.emplace_back(tick, std::move(it->second));
         it = graphics_cache.erase(it);
         ++evicted;
+    }
+    if (mp4_retain_pipelines && (kept_mp4 != 0 || evicted != 0)) {
+        LOG_INFO(Render_Vulkan, "EDEN_PIPELINE_V10 keep_extra={} evicted={} headroom_ok={}",
+                 kept_mp4, evicted, retain_mp4);
     }
     if (evicted == 0) {
         return;

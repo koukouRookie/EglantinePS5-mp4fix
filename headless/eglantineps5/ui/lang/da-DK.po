@@ -2405,3 +2405,15 @@ msgstr "SWAPFIL"
 #: pe/ui/game_options.cpp, pe/ui/settings.cpp
 msgid "A game short of memory may write some of it to the console's storage: up to 8 GiB a day, which wears the flash. Off, a game that runs out of memory ends."
 msgstr "Et spil, der mangler hukommelse, kan skrive noget af den til konsollens lager: op til 8 GiB om dagen, hvilket slider på flashhukommelsen. Slået fra slutter et spil, der løber tør for hukommelse."
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anti-aliasing"
+msgstr "Kantudjævning"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anisotropic filtering"
+msgstr "Anisotropisk filtrering"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Game default"
+msgstr "Spillets standard"

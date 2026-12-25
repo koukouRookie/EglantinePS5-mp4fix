@@ -56,6 +56,8 @@ enum VideoRow : int
     video_filter,
     video_refresh,
     video_overlay,
+    video_anti_aliasing,
+    video_anisotropic_filtering,
     // The overlay's look: its size and corner, then a switch for each field of its line, in the
     // order of hud.h's kHudField* bits (the renderer is bit 0).
     video_overlay_size,
@@ -76,6 +78,8 @@ enum VideoRow : int
     video_frame_gen_multiplier,
     kVideoRows,
 };
+constexpr const char *kAntiAliasingNames[] = {TR("Off"), "FXAA", "SMAA"};
+constexpr const char *kAnisotropyNames[] = {TR("Automatic"), TR("Game default"), "2x", "4x", "8x", "16x"};
 constexpr int kFrameGenTargets = 6;     // Auto, 60, 90, 120, 144, 240 Hz (settings_store.h)
 constexpr int kFrameGenMultipliers = 3; // 2x, 3x, 4x
 constexpr int kHudSizes = 3;            // 1x, 1.5x, 2x (settings_store.h, kHudSizeKeys)
@@ -592,6 +596,10 @@ void Launcher::press_dialog(Key key)
         }
         else if (option_ == video_refresh)
             prefs_.refresh = prefs_.refresh != 0 ? 0 : 1;
+        else if (option_ == video_anti_aliasing)
+            prefs_.anti_aliasing = (std::clamp(prefs_.anti_aliasing, 0, 2) + step + 3) % 3;
+        else if (option_ == video_anisotropic_filtering)
+            prefs_.anisotropic_filtering = (std::clamp(prefs_.anisotropic_filtering, 0, 5) + step + 6) % 6;
         else if (option_ == video_overlay_size)
             prefs_.hud_size = (std::clamp(prefs_.hud_size, 0, kHudSizes - 1) + step + kHudSizes) % kHudSizes;
         else if (option_ == video_overlay_corner)
@@ -814,6 +822,8 @@ void Launcher::draw_dialog(Canvas &c, Modal modal, float open)
             pick(services_.filter_labels(), prefs_.filter),
             hertz(prefs_.refresh),
             std::string{}, // FPS overlay: a switch
+            tr(kAntiAliasingNames[std::clamp(prefs_.anti_aliasing, 0, 2)]),
+            tr(kAnisotropyNames[std::clamp(prefs_.anisotropic_filtering, 0, 5)]),
             tr(kHudSizeNames[std::clamp(prefs_.hud_size, 0, kHudSizes - 1)]),
             tr(kHudCornerNames[std::clamp(prefs_.hud_corner, 0, kHudCorners - 1)]),
             {}, {}, {}, {}, {}, {}, {}, {}, // the overlay's fields: switches
@@ -824,10 +834,12 @@ void Launcher::draw_dialog(Canvas &c, Modal modal, float open)
                 fill(tr("{0} Hz"), {kFrameGenTargetNames[std::clamp(prefs_.frame_gen_target, 1, kFrameGenTargets - 1)]}),
             kFrameGenMultiplierNames[std::clamp(prefs_.frame_gen_multiplier, 0, kFrameGenMultipliers - 1)],
         };
+        static_assert(std::size(values) == kVideoRows);
         const bool locked_frame_gen = frame_gen_locked();
         static constexpr const char *kNames[kVideoRows] = {
             TR("Renderer"),         TR("Output resolution"), TR("Resolution"),
             TR("Upscaling filter"), TR("Refresh rate"),      TR("FPS overlay"),
+            TR("Anti-aliasing"), TR("Anisotropic filtering"),
             TR("Overlay size"),     TR("Overlay corner"),    TR("Overlay: renderer"),
             TR("Overlay: FPS"),     TR("Overlay: worst frame"), TR("Overlay: speed"),
             TR("Overlay: CPU"),     TR("Overlay: GPU"),      TR("Overlay: free memory"),

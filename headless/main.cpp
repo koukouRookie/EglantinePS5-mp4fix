@@ -65,6 +65,7 @@ extern "C" void eden_swap_session(int allowed) __attribute__((weak));
 #include "native_directory.h"
 #include "extracted_game.h"
 #include "cache_budget.h"
+#include "shader_profile.h"
 #include "guest_clock.h"
 #include "performance.h"
 #include "crash_site.h"
@@ -90,6 +91,9 @@ extern "C" std::int64_t sceKernelGetDirectMemorySize();
 #include "mock_devices.h"
 #endif
 #include "common/fs/path_util.h"
+#if defined(__PROSPERO__)
+#include "common/av_sync.h"
+#endif
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -757,6 +761,13 @@ int main(int argc, char** argv) {
         const uint64_t game_title = 0;
 #endif
         Eden::session_title.store(game_title);
+#if defined(__PROSPERO__)
+        Eden::AvSync::Reset(backend == Eden::GraphicsBackend::Vulkan);
+        LOG_INFO(Frontend, "EDEN_AV_SYNC_V13 enabled={} manual_ms={} max_ms={}",
+                 Eden::AvSync::Enabled(),
+                 Eden::AvSync::manual_ms.load(std::memory_order_relaxed),
+                 Eden::AvSync::MaxDelayMs);
+#endif
         const unsigned cycles = game ? 1 : 3;
         const bool devices = EDEN_DEVICE_FRONTEND;
         if (game) {
@@ -795,6 +806,15 @@ int main(int argc, char** argv) {
         }
         const char* user_dir = "user";
 #endif
+#if defined(PS5_NATIVE) && defined(EDEN_PS5_VULKAN)
+        // The existing per-frame trace distinguishes pipeline misses, fences, cache GC
+        // and other GPU work. Enable only for the MP4 test session, respecting env.txt.
+        const bool mp4_v9_trace = game_title == 0x010019A01E2F2000ULL &&
+            backend == Eden::GraphicsBackend::Vulkan &&
+            std::getenv("EDEN_NX2_STUTTER_TRACE") == nullptr;
+        if (mp4_v9_trace) setenv("EDEN_NX2_STUTTER_TRACE", "1", 1);
+        SCOPE_EXIT { if (mp4_v9_trace) unsetenv("EDEN_NX2_STUTTER_TRACE"); };
+#endif
         const auto passed = [&](const char* name) {
 #if defined(EDEN_DEV_PROFILE) && defined(PS5_NATIVE)
             Eden::Stall::Progress(name);
@@ -822,6 +842,12 @@ int main(int argc, char** argv) {
             return 2;
         }
         Common::FS::CreateEdenPaths();
+#if defined(PS5_NATIVE) && defined(EDEN_PS5_OPENGL)
+        // The global path is read by all shader cache users. Restore it only after
+        // the session's Core, renderer and background cache writers are destroyed.
+        const auto original_shader_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir);
+        SCOPE_EXIT { Common::FS::SetEdenPath(Common::FS::EdenPath::ShaderDir, original_shader_dir); };
+#endif
 #ifdef PS5_NATIVE
         Common::FS::SetEdenPath(Common::FS::EdenPath::KeysDir, Eden::AssetsPath("keys"));
         // Mods come from the game files folder's mods/ (mods.h). Without that folder Eden's own
@@ -1143,6 +1169,19 @@ int main(int argc, char** argv) {
             const int filter = video.upscaling_filter;
             Settings::values.resolution_setup.SetValue(resolutions[resolution]);
             Settings::values.scaling_filter.SetValue(filters[filter]);
+            static constexpr Settings::AntiAliasing aa_modes[] = {
+                Settings::AntiAliasing::None, Settings::AntiAliasing::Fxaa, Settings::AntiAliasing::Smaa};
+            static constexpr Settings::AnisotropyMode af_modes[] = {
+                Settings::AnisotropyMode::Automatic, Settings::AnisotropyMode::Default,
+                Settings::AnisotropyMode::X2, Settings::AnisotropyMode::X4,
+                Settings::AnisotropyMode::X8, Settings::AnisotropyMode::X16};
+            static_assert(std::size(aa_modes) == std::size(Eden::kAntiAliasingKeys));
+            static_assert(std::size(af_modes) == std::size(Eden::kAnisotropyKeys));
+            Settings::values.anti_aliasing.SetValue(aa_modes[video.anti_aliasing]);
+            Settings::values.max_anisotropy.SetValue(af_modes[video.anisotropic_filtering]);
+            Eden::Report("launch", fmt::format("EDEN_GRAPHICS_V11 AA={} AF={}",
+                Eden::kAntiAliasingKeys[video.anti_aliasing],
+                Eden::kAnisotropyKeys[video.anisotropic_filtering]).c_str());
             Settings::UpdateRescalingInfo();
             // ASTC textures are kept as BC3 (ProsperoEden). The console's GPU has no ASTC, so Eden
             // holds such a texture decoded, at four bytes a pixel; BC3 takes one. A large open-world
@@ -1322,6 +1361,66 @@ int main(int argc, char** argv) {
             const std::string mods = Eden::Mods::Summary(all_mods, mods_off, cheats_on);
             Settings::values.disabled_addons[title] = mods_off;
             Eden::Report("launch", ("Mods: " + mods).c_str());
+            if (game && backend == Eden::GraphicsBackend::Vulkan) {
+                // Use effective game/graphics values, not the global launcher defaults or
+                // the human-readable mod summary (which omits individual cheat identities).
+                std::vector<std::pair<std::string, unsigned>> active_mods;
+                for (const auto& mod : all_mods) {
+                    if (std::find(mods_off.begin(), mods_off.end(), mod.name) == mods_off.end())
+                        active_mods.emplace_back(mod.name, mod.kinds);
+                }
+                std::sort(active_mods.begin(), active_mods.end());
+                auto chosen_cheats = cheats_on;
+                std::sort(chosen_cheats.begin(), chosen_cheats.end());
+                using Json = nlohmann::json;
+                Json profile{
+                    {"schema", 1},
+                    {"title", title_id},
+                    {"game_path", guest ? std::string(guest) : std::string{}},
+                    {"backend", Eden::BackendName(backend)},
+                    {"docked", unsigned(Settings::values.use_docked_mode.GetValue())},
+                    {"resolution", unsigned(Settings::values.resolution_setup.GetValue())},
+                    {"filter", unsigned(Settings::values.scaling_filter.GetValue())},
+                    {"output", video.output},
+                    {"refresh", video.refresh},
+                    {"skip_game_aa", video.skip_game_aa},
+                    {"astc_recompression", unsigned(Settings::values.astc_recompression.GetValue())},
+                    {"astc_decode", unsigned(Settings::values.accelerate_astc.GetValue())},
+                    {"async_shaders", Settings::values.use_asynchronous_shaders.GetValue()},
+                    {"gpu_accuracy", unsigned(Settings::values.current_gpu_accuracy)},
+                    {"cpu_accuracy", unsigned(Settings::values.cpu_accuracy.GetValue())},
+                    {"dma_accuracy", unsigned(Settings::values.dma_accuracy.GetValue())},
+                    {"gpu_clock", unsigned(Settings::values.gpu_clock.GetValue())},
+                    {"reactive_flushing", speed.reactive_flushing},
+                    {"skip_invalidation", speed.skip_invalidation},
+                    {"vertex_input_dynamic", Settings::values.vertex_input_dynamic_state.GetValue()},
+                    {"dynamic_state", unsigned(Settings::values.dyna_state.GetValue())},
+                    {"null_descriptor", !Eden::DevVulkan::disable_null_descriptor},
+                    {"descriptor_buffer", !Eden::DevVulkan::disable_descriptor_buffer},
+                    {"robustness2", Eden::DevVulkan::robustness2},
+                    {"sparse", !Eden::DevVulkan::disable_sparse},
+                    {"mods", active_mods},
+                    {"cheats", chosen_cheats},
+                };
+#ifdef EDEN_PS5_FRAMEGEN
+                profile["frame_gen"] = Settings::values.frame_gen.GetValue();
+                profile["frame_gen_type"] = unsigned(Settings::values.frame_gen_type.GetValue());
+                profile["frame_gen_target"] = Settings::values.frame_gen_target_rate.GetValue();
+                profile["frame_gen_multiplier"] = Settings::values.frame_gen_multiplier.GetValue();
+#endif
+                // Old profiles used the unchanged FXAA/Automatic defaults implicitly.
+                // Keep those caches reusable; non-default selections get separate manifests.
+                if (video.anti_aliasing != Eden::kDefaultAntiAliasing)
+                    profile["anti_aliasing"] = unsigned(Settings::values.anti_aliasing.GetValue());
+                if (video.anisotropic_filtering != Eden::kDefaultAnisotropy)
+                    profile["anisotropic_filtering"] = unsigned(Settings::values.max_anisotropy.GetValue());
+                const auto selection = Eden::ShaderProfile::Select(original_shader_dir, profile.dump());
+                Common::FS::SetEdenPath(Common::FS::EdenPath::ShaderDir, selection.directory);
+                if (Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir) != selection.directory)
+                    throw std::runtime_error("Cannot activate shader cache profile");
+                Eden::Report("cache", fmt::format("EDEN_SHADER_PROFILE_V8 title={} mode={} path={}",
+                    title_id, selection.reused ? "reuse" : "new", selection.directory.string()).c_str());
+            }
             Eden::Crash::SetSession("game " + std::filesystem::path(guest).filename().string() + " (" + title_id +
                                     "), " + Eden::BackendName(backend) + ", resolution " +
                                     Eden::kResolutionKeys[resolution] + ", " + Eden::kUpscalingFilterLabels[filter] +

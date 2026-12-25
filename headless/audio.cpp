@@ -6,6 +6,8 @@
 #include <stdexcept>
 #include "audio_core/sink/null_sink.h"
 #include "common/logging.h"
+#include "common/av_sync.h"
+#include "core/core.h"
 #include "native_audio.hpp"
 #include "audio_out_init.h"
 
@@ -32,12 +34,28 @@ AudioStream::AudioStream(Core::System& system, u32 channels, const std::string& 
         throw std::runtime_error("sceAudioOutSetVolume failed");
     }
     try {
-        worker = std::jthread([this](std::stop_token stop) {
+        // Allocate the bounded history before starting the worker, not on the audio thread stack.
+        worker = std::jthread([this, delay = std::make_unique<AvSync::DelayLine>()](std::stop_token stop) {
             std::array<s16, kAudioOutGrain * 2> block{};
+            unsigned av_log_blocks = 0;
             std::unique_lock lock(mutex);
             while (!stop.stop_requested()) {
                 if (!wake.wait(lock, stop, [this] { return !IsPaused(); })) break;
                 ProcessAudioOutAndRender(block, kAudioOutGrain);
+                if (reset_av_delay || this->system.IsPaused() || this->system.IsShuttingDown()) {
+                    delay->Reset();
+                    reset_av_delay = false;
+                }
+                if (AvSync::Enabled() && !this->system.IsPaused() && !this->system.IsShuttingDown()) {
+                    delay->Apply(block, AvSync::TargetFrames());
+                    if (++av_log_blocks % 938 == 1) {
+                        LOG_INFO(Audio_Sink, "EDEN_AV_SYNC_V13 audio={} applied_us={} target_us={}",
+                                 name, delay->AppliedFrames() * 1000000ULL / AvSync::SampleRate,
+                                 AvSync::TargetFrames() * 1000000ULL / AvSync::SampleRate);
+                    }
+                } else if (this->system.IsPaused() || this->system.IsShuttingDown()) {
+                    block.fill(0);
+                }
                 // AudioOut paces complete 256-frame, 48 kHz stereo blocks.
                 in_flight = true;
                 lock.unlock();
@@ -65,12 +83,17 @@ AudioStream::AudioStream(Core::System& system, u32 channels, const std::string& 
 AudioStream::~AudioStream() { Finalize(); }
 void AudioStream::Start(bool) {
     std::scoped_lock lock(mutex);
-    if (handle >= 0 && !failed) { paused = false; wake.notify_one(); }
+    if (handle >= 0 && !failed) {
+        if (IsPaused()) reset_av_delay = true;
+        paused = false;
+        wake.notify_one();
+    }
 }
 void AudioStream::Stop() {
     SignalPause();
     std::unique_lock lock(mutex);
     wake.wait(lock, [this] { return !in_flight; });
+    reset_av_delay = true;
 }
 void AudioStream::Finalize() {
     worker.request_stop();

@@ -2405,3 +2405,15 @@ msgstr "LAPOZÓFÁJL"
 #: pe/ui/game_options.cpp, pe/ui/settings.cpp
 msgid "A game short of memory may write some of it to the console's storage: up to 8 GiB a day, which wears the flash. Off, a game that runs out of memory ends."
 msgstr "Egy kevés memóriával futó játék annak egy részét a konzol tárhelyére írhatja: naponta legfeljebb 8 GiB-ot, ami koptatja a flash-tárat. Kikapcsolva a memóriából kifogyó játék leáll."
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anti-aliasing"
+msgstr "Élsimítás"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anisotropic filtering"
+msgstr "Anizotrop szűrés"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Game default"
+msgstr "Játék alapértéke"

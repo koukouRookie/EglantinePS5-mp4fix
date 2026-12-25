@@ -171,6 +171,18 @@ def fetch_git(item):
         staging.rename(path)
     if 'setup' in item and not (path / item['setup_creates']).exists():
         print(f'deps: setting up {item["name"]}: {" ".join(item["setup"])}', flush=True)
+        if item['name'] == 'boilerplate':
+            # Preseed the pinned zlib archive from the upstream GitHub release.
+            # The fossils mirror returned bytes that did not match the pinned SHA-256.
+            # Keep the original checksum and let the bootstrapper verify it again.
+            zlib_hash = 'bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16'
+            zlib_path = path / '.deps/native/zlib/zlib-1.3.2.tar.gz'
+            if not zlib_path.exists() or digest(zlib_path, 'sha256') != zlib_hash:
+                zlib_archive = download(
+                    'https://github.com/madler/zlib/releases/download/v1.3.2/zlib-1.3.2.tar.gz',
+                    'sha256', zlib_hash, 'zlib-1.3.2.tar.gz')
+                zlib_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(zlib_archive, zlib_path)
         subprocess.run(item['setup'], cwd=path, check=True)
 
 

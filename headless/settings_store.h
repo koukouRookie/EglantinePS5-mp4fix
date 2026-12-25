@@ -77,6 +77,10 @@ inline constexpr int kNativeResolution = 2;
 inline constexpr const char* kUpscalingFilterKeys[] = {"bilinear", "fsr", "bicubic", "nearest", "fsr3"};
 inline constexpr const char* kUpscalingFilterLabels[] = {"Bilinear", "AMD FSR", "Bicubic", "Nearest", "AMD FSR 3"};
 static_assert(std::size(kUpscalingFilterLabels) == std::size(kUpscalingFilterKeys));
+inline constexpr const char* kAntiAliasingKeys[] = {"off", "fxaa", "smaa"};
+inline constexpr const char* kAnisotropyKeys[] = {"automatic", "game", "2x", "4x", "8x", "16x"};
+inline constexpr int kDefaultAntiAliasing = 1; // FXAA: the previous core default
+inline constexpr int kDefaultAnisotropy = 0; // Automatic: the previous core default
 // Settings > Video: the refresh rate of the output while a game runs. 120 Hz is asked of the
 // display (display_refresh.h); one that cannot show it stays at 60 Hz.
 inline constexpr const char* kRefreshKeys[] = {"60", "120"};
@@ -172,6 +176,8 @@ struct Preferences {
     // Settings > Video: skip the anti-aliasing network some games run on tensor cores (Ocarina of
     // Time's, video_core/oot_network.h) for a plain upscale; off runs the game's own.
     bool skip_game_aa = true;
+    int anti_aliasing = kDefaultAntiAliasing;
+    int anisotropic_filtering = kDefaultAnisotropy;
 };
 
 inline int KeyIndex(const std::string& value, const char* const* keys, int count, int fallback) {
@@ -401,6 +407,10 @@ inline Preferences LoadPreferences(const std::string& file = SettingsFile()) {
                              kOutputKeys, int(std::size(kOutputKeys)), result.output);
     result.frame_gen = Settings::Bool(document, Json::json_pointer("/video/frame_gen"), result.frame_gen);
     result.skip_game_aa = Settings::Bool(document, Json::json_pointer("/video/skip_game_aa"), result.skip_game_aa);
+    result.anti_aliasing = KeyIndex(Settings::String(document, Json::json_pointer("/video/anti_aliasing")),
+        kAntiAliasingKeys, int(std::size(kAntiAliasingKeys)), result.anti_aliasing);
+    result.anisotropic_filtering = KeyIndex(Settings::String(document, Json::json_pointer("/video/anisotropic_filtering")),
+        kAnisotropyKeys, int(std::size(kAnisotropyKeys)), result.anisotropic_filtering);
     result.frame_gen_type = KeyIndex(Settings::String(document, Json::json_pointer("/video/frame_gen_type")),
                                      kFrameGenTypeKeys, int(std::size(kFrameGenTypeKeys)), result.frame_gen_type);
     result.frame_gen_target = KeyIndex(
@@ -440,6 +450,8 @@ inline bool SavePreferences(const Preferences& value, const std::string& file = 
         (value.backend != GraphicsBackend::OpenGL && value.backend != GraphicsBackend::Vulkan) ||
         value.resolution < 0 || value.resolution >= int(std::size(kResolutionKeys)) ||
         value.upscaling_filter < 0 || value.upscaling_filter >= int(std::size(kUpscalingFilterKeys)) ||
+        value.anti_aliasing < 0 || value.anti_aliasing >= int(std::size(kAntiAliasingKeys)) ||
+        value.anisotropic_filtering < 0 || value.anisotropic_filtering >= int(std::size(kAnisotropyKeys)) ||
         value.refresh < 0 || value.refresh >= int(std::size(kRefreshKeys)) ||
         value.output < 0 || value.output >= int(std::size(kOutputKeys)) ||
         value.frame_gen_type < 0 || value.frame_gen_type >= int(std::size(kFrameGenTypeKeys)) ||
@@ -462,6 +474,8 @@ inline bool SavePreferences(const Preferences& value, const std::string& file = 
     document["video"]["output_resolution"] = kOutputKeys[value.output];
     document["video"]["frame_gen"] = value.frame_gen;
     document["video"]["skip_game_aa"] = value.skip_game_aa;
+    document["video"]["anti_aliasing"] = kAntiAliasingKeys[value.anti_aliasing];
+    document["video"]["anisotropic_filtering"] = kAnisotropyKeys[value.anisotropic_filtering];
     document["video"]["frame_gen_type"] = kFrameGenTypeKeys[value.frame_gen_type];
     document["video"]["frame_gen_target"] = kFrameGenTargetKeys[value.frame_gen_target];
     document["video"]["frame_gen_multiplier"] = kFrameGenMultiplierKeys[value.frame_gen_multiplier];
@@ -533,6 +547,8 @@ struct GameSettings {
     ButtonMapping mapping = kDefaultMapping;
     std::array<int, kPerformanceSwitches> performance{-1, -1, -1, -1, -1, -1, -1, -1};  // kPerformanceKeys
     int64_t rng_seed = -1;      // 0 to 4294967295, or -1: no seed (load_address.h)
+    int anti_aliasing = -1;
+    int anisotropic_filtering = -1;
 };
 // The seed a typed text names: digits and nothing else, 0 to 4294967295. -1 for any other text.
 inline int64_t RngSeedFromText(std::string_view text) {
@@ -562,6 +578,8 @@ inline GameSettings LoadGameSettings(uint64_t title_id, const std::string& file 
     result.upscaling_filter = KeyIndex(key("upscaling_filter"), kUpscalingFilterKeys,
                                        int(std::size(kUpscalingFilterKeys)), -1);
     result.refresh = KeyIndex(key("refresh_rate"), kRefreshKeys, int(std::size(kRefreshKeys)), -1);
+    result.anti_aliasing = KeyIndex(key("anti_aliasing"), kAntiAliasingKeys, int(std::size(kAntiAliasingKeys)), -1);
+    result.anisotropic_filtering = KeyIndex(key("anisotropic_filtering"), kAnisotropyKeys, int(std::size(kAnisotropyKeys)), -1);
     result.frame_gen_type = KeyIndex(key("frame_gen_type"), kFrameGenTypeKeys,
                                      int(std::size(kFrameGenTypeKeys)), -1);
     result.frame_gen_target = KeyIndex(key("frame_gen_target"), kFrameGenTargetKeys,
@@ -601,6 +619,8 @@ inline bool SaveGameSettings(uint64_t title_id, const GameSettings& value, const
     if (!title_id || value.renderer >= int(std::size(kRendererKeys)) ||
         value.resolution >= int(std::size(kResolutionKeys)) ||
         value.upscaling_filter >= int(std::size(kUpscalingFilterKeys)) ||
+        value.anti_aliasing < -1 || value.anti_aliasing >= int(std::size(kAntiAliasingKeys)) ||
+        value.anisotropic_filtering < -1 || value.anisotropic_filtering >= int(std::size(kAnisotropyKeys)) ||
         value.refresh >= int(std::size(kRefreshKeys)) || value.language >= int(std::size(kLanguageKeys)) ||
         value.controller >= int(std::size(kControllerKeys)) ||
         value.frame_gen_type >= int(std::size(kFrameGenTypeKeys)) ||
@@ -622,6 +642,8 @@ inline bool SaveGameSettings(uint64_t title_id, const GameSettings& value, const
     store("renderer", value.renderer, kRendererKeys);
     store("resolution", value.resolution, kResolutionKeys);
     store("upscaling_filter", value.upscaling_filter, kUpscalingFilterKeys);
+    store("anti_aliasing", value.anti_aliasing, kAntiAliasingKeys);
+    store("anisotropic_filtering", value.anisotropic_filtering, kAnisotropyKeys);
     store("refresh_rate", value.refresh, kRefreshKeys);
     store("frame_gen_type", value.frame_gen_type, kFrameGenTypeKeys);
     store("frame_gen_target", value.frame_gen_target, kFrameGenTargetKeys);
@@ -657,6 +679,8 @@ inline Preferences PreferencesFor(uint64_t title_id, const std::string& file = S
     if (game.renderer >= 0) result.backend = game.renderer == 0 ? GraphicsBackend::OpenGL : GraphicsBackend::Vulkan;
     if (game.resolution >= 0) result.resolution = game.resolution;
     if (game.upscaling_filter >= 0) result.upscaling_filter = game.upscaling_filter;
+    if (game.anti_aliasing >= 0) result.anti_aliasing = game.anti_aliasing;
+    if (game.anisotropic_filtering >= 0) result.anisotropic_filtering = game.anisotropic_filtering;
     if (game.refresh >= 0) result.refresh = game.refresh;
     if (game.hud >= 0) result.hud = game.hud == 1;
     if (game.frame_gen >= 0) result.frame_gen = game.frame_gen == 1;

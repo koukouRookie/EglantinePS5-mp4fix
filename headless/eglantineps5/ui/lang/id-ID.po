@@ -2405,3 +2405,15 @@ msgstr "FILE SWAP"
 #: pe/ui/game_options.cpp, pe/ui/settings.cpp
 msgid "A game short of memory may write some of it to the console's storage: up to 8 GiB a day, which wears the flash. Off, a game that runs out of memory ends."
 msgstr "Game yang kekurangan memori dapat menulis sebagiannya ke penyimpanan konsol: hingga 8 GiB per hari, yang mengausi memori flash. Jika mati, game yang kehabisan memori akan berakhir."
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anti-aliasing"
+msgstr "Antialiasing"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Anisotropic filtering"
+msgstr "Pemfilteran anisotropik"
+
+#: pe/ui/game_options.cpp pe/ui/settings.cpp
+msgid "Game default"
+msgstr "Bawaan game"
